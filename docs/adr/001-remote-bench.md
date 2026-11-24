@@ -22,12 +22,17 @@ The runner already builds, detects, flashes, resets, reads serial and judges ste
 - A job that outlives `--job-timeout` has its process group ended, and `serve` stopping ends the running child's group.
 - A job whose board is not attached fails after `--detect-timeout` (default 30 s), which `serve` passes to the child as `run --detect-timeout`, so a missing board cannot hold the worker.
 - The board's optional `mac` travels with the upload, is validated as `aa:bb:cc:dd:ee:ff` and pinned in the job's `bench.toml`.
-- `--unique-board` makes detection probe every port and refuse a second same-chip match, because a shared bench must not flash whichever board answers first; local `run` keeps first-match unless asked.
+- `--unique-board` makes detection probe every port and refuse a second same-chip match.
+- A shared bench must not flash whichever board answers first; local `run` keeps first-match unless asked.
 - With `--unique-board` an unpinned job waits while a port is busy or silent, since that port could be a second match; the deadline error names it.
 - A SIGKILL of `serve` cannot run that cleanup and may orphan a flashing child; a restart marks interrupted jobs as `error`.
-- Off loopback, `serve` requires a bearer token from a TOML token file on every request and TLS terminated by uvicorn; it refuses to start with either missing, so the tool and not the README keeps the bench closed.
-- The token check is the outermost ASGI middleware, so a stranger gets 401 before any of the body is read; the file is re-read per request, and the job records the token's name as `submitter`, never the token.
-- The client takes the token, the bench URL and a private CA from `RUSTYFARIAN_BENCH_TOKEN`, `RUSTYFARIAN_BENCH_URL` and `RUSTYFARIAN_BENCH_CA`, the channel the devcontainer template already forwards through `remoteEnv`, and refuses to send a token over `http://` to a non-loopback host.
+- Off loopback, `serve` requires a bearer token from a TOML token file on every request and TLS terminated by uvicorn.
+- Off loopback, `serve` refuses to start with either missing, so the tool and not the README keeps the bench closed.
+- The token check is the outermost ASGI middleware, so a stranger gets 401 before any of the body is read.
+- The token file is re-read per request, and the job records the token's name as `submitter`, never the token.
+- The client takes the token, the bench URL and a private CA from `RUSTYFARIAN_BENCH_TOKEN`, `RUSTYFARIAN_BENCH_URL` and `RUSTYFARIAN_BENCH_CA`.
+- That is the channel the devcontainer template already forwards through `remoteEnv`.
+- The client refuses to send a token over `http://` to a non-loopback host.
 - A loopback request skips any HTTP proxy, so a token sent to `http://127.0.0.1` through an ssh tunnel never reaches a proxy in the clear.
 
 ## Consequences

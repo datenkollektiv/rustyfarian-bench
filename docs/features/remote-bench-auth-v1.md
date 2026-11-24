@@ -7,7 +7,9 @@ desk-work: available
 # Feature: Remote Bench Auth v1
 
 Rust development runs in a firewalled devcontainer that sees no USB; the boards hang on a Pi running `serve`.
-Today anyone who reaches the port can flash a board and read every job, so `serve` learns to require a bearer token over TLS, and `submit` picks the token up from the environment the devcontainer template already forwards.
+Today anyone who reaches the port can flash a board and read every job.
+So `serve` learns to require a bearer token over TLS.
+And `submit` picks the token up from the environment the devcontainer template already forwards.
 
 ## Decisions
 |                                                          Decision | Reason                                                                       | Rejected Alternative                                  |
