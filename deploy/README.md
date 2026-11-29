@@ -281,6 +281,7 @@ The certificate lasts 825 days and is reissued when the name changes or less tha
 **`base`** — a calm, locked-down host:
 
 - `systemd-timesyncd` keeping the clock right, which TLS and apt need; every run waits up to two minutes for its sync before apt refreshes the lists, and fails if NTP stays out of reach;
+  `ntpdig <server>` (Trixie's replacement for `sntp`) queries a server by hand;
 - `apt full-upgrade` with `just pi-upgrade` only, and `unattended-upgrades` for Debian's daily security and point-release fixes; a pending reboot is reported, never done by the play;
 - the Wi-Fi from `PI_WIFI_SSID` and `PI_WIFI_PSK` in `pi.env`, taking over the profile cloud-init made, so a PSK change needs no reflash;
   an empty `PI_WIFI_SSID` leaves the profile alone, and a new SSID adds a profile next to the old one, which you delete with `nmcli connection delete`;
