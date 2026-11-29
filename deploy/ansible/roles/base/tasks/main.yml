@@ -45,6 +45,7 @@
     name:
       - git                 # uv installs rustyfarian-bench from a git tag
       - nftables
+      - ntpsec-ntpdig       # `ntpdig <server>` queries NTP by hand; trixie has no sntp
       - python3-cryptography  # community.crypto keys and CSRs on the Pi
       - systemd-timesyncd   # TLS needs a correct clock
       - unattended-upgrades
