@@ -45,6 +45,7 @@ Files to update when bumping to `X.Y.Z`:
 - `pyproject.toml` — `version`
 - `src/rustyfarian_bench/__init__.py` — `__version__`
 - `uv.lock` — the `rustyfarian-bench` package entry; regenerate with `just lock`, never by hand
+- `README.md` — the `@vX.Y.Z` pins under Getting started; `tests/test_readme_pin.py` fails `just verify` while they differ from `__version__`
 
 Post-release version bump: none.
 

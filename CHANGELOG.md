@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - The bench host installs `ntpsec-ntpdig`, so `ntpdig <server>` queries an NTP server by hand; Trixie has no `sntp`.
 
+### Changed
+
+- The README's pinned tag follows the package version, checked by `just verify`; the workflows use `actions/checkout@v7`, the family pin.
+
 ## [0.9.0] - 2026-11-24
 
 ### Added

@@ -27,11 +27,11 @@ The runner builds the example, waits for the right board, flashes and resets it,
 - Python ≥ 3.12 is enough; `uvx` provisions it if missing.
 - Hardware runs are tested on macOS only; Linux serial ports are detected but untested on a bench, and Windows is unsupported.
 
-A consumer runs a pinned release without a checkout; bumping the tag in its `bench` recipe opts into a new release:
+A consumer runs a pinned release without a checkout; bumping the tag in its `bench` recipe opts into a new release ([all tags](https://github.com/datenkollektiv/rustyfarian-bench/tags)):
 
 ```bash
-uvx --from git+https://github.com/datenkollektiv/rustyfarian-bench@v0.7.0 rustyfarian-bench --repo . list
-uvx --from git+https://github.com/datenkollektiv/rustyfarian-bench@v0.7.0 rustyfarian-bench --repo . run s3
+uvx --from git+https://github.com/datenkollektiv/rustyfarian-bench@v0.9.0 rustyfarian-bench --repo . list
+uvx --from git+https://github.com/datenkollektiv/rustyfarian-bench@v0.9.0 rustyfarian-bench --repo . run s3
 ```
 
 ## Usage
