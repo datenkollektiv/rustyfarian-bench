@@ -5,14 +5,13 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 dist/
-review-queue/
 .claude/
 CLAUDE.md
 memory/
 tmp/
-release/
-# the session handoff note, local only
-continue-here.md
+/var/
+# the default `serve --outbox`: job directories hold uploaded images
+/outbox/
 deploy/ansible/.collections/
 deploy/ansible/inventory.yml
 # the bench's board catalogue: real MACs stay out of this public repo

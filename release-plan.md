@@ -31,7 +31,7 @@ Before finalizing the changelog:
 - [ ] `CHANGELOG.md` has an `[Unreleased]` section with content.
 - [ ] Version consistent across the files listed under Version Bump.
 - [ ] At least one consumer bench run passed on hardware.
-- [ ] No bug report waits in `review-queue/`: each is filed in `docs/bugs/` and fixed, or still open there with a known workaround; a bug this release introduces blocks it.
+- [ ] No bug report waits in `var/requests/`: each is filed in `docs/bugs/` and fixed, or still open there with a known workaround; a bug this release introduces blocks it.
 
 After pushing the release commit, before tagging:
 
@@ -107,7 +107,7 @@ If the tag must go before any consumer pinned it:
 
 ## Release Record Location
 
-Each release produces files in `release/`, which is gitignored and kept for internal use only:
+Each release produces files in `var/release/`, which is gitignored and kept for internal use only:
 
 1. `YYYY-MM-DD-<version>-preflight.md` — pre-flight assessment
 2. `YYYY-MM-DD-<version>-plan.md` — ordered execution plan

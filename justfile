@@ -86,7 +86,7 @@ act job="":
         act -j "$j" --pull=false -P ubuntu-latest=catthehacker/ubuntu:act-latest {{ ci_repo_flag }}
     done
 
-# remove scratch files, build output and tool caches; keeps .venv and release/
+# remove scratch files, build output and tool caches; keeps .venv and var/
 [group('dev')]
 clean:
     cd "{{ justfile_directory() }}" && rm -rf tmp dist .pytest_cache .mypy_cache .ruff_cache
