@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import logging
 import os
 import signal
 import sys
 import threading
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 from . import __version__, client, config, device, remote, ui
-from .runner import Options, Session
+from .runner import Options, Session, steps_for
+
+# the same path as in the serve and display unit templates under deploy/ansible/roles
+STATUS_FILE = Path("/run/rustyfarian-bench/status.json")
 
 
 def _positive_seconds(text: str) -> float:
@@ -58,8 +64,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
         twins=not args.no_twins,
         mode="unattended" if args.unattended else "attended" if args.attended else None,
     )
+    # SIGTERM or an SSH drop must still restore hub power; other runs keep their signals.
+    hubbed = any(s.hub_action for sc in scenarios for s in steps_for(sc, opts.mode))
     try:
-        outcome = Session(cfg, opts).run(scenarios, first_example=target)
+        with _signals_as_interrupt() if hubbed else contextlib.nullcontext():
+            outcome = Session(cfg, opts).run(scenarios, first_example=target)
     except KeyboardInterrupt:
         print()
         ui.warn("aborted")
@@ -159,6 +168,179 @@ def _cmd_kiosk(args: argparse.Namespace) -> int:
         )
     finally:
         signal.signal(signal.SIGTERM, previous)
+
+
+def _hub_open(args: argparse.Namespace) -> tuple[Any, str, Path]:
+    """The attached hub, its USB serial number and the map file path."""
+    from . import hub as hub_mod
+    from . import hub_map
+
+    if args.port and args.serial:
+        raise config.ConfigError("give --port or --serial, not both")
+    port = args.port or hub_mod.find_port(args.serial)
+    serial = hub_mod.port_serial(port)  # before the port is opened
+    return hub_mod.SmartUSBHub(port), serial, args.map or hub_map.default_path()
+
+
+def _hub_status(hub: Any, serial: str, map_path: Path) -> int:
+    from . import hub as hub_mod
+    from . import hub_map
+
+    # status is a diagnosis: an unreadable or broken map must not hide the hub itself
+    try:
+        loaded = hub_map.load(map_path)
+    except config.ConfigError as e:
+        ui.warn(f"{e}; locations not shown")
+        loaded = None
+    if loaded is not None and serial:
+        try:
+            hub_map.check_serial(loaded, serial)
+        except hub_map.HubMapError as e:
+            ui.warn(str(e))
+            loaded = None
+    major, minor = hub.firmware()
+    revision, version = hub.hardware()
+    print(f"firmware {major}.{minor}")
+    print(f"hardware {version} (revision {revision})")
+    for ch in hub_mod.CHANNELS:
+        location = loaded.channels.get(ch) if loaded else None
+        print(
+            f"ch{ch} power={'on' if hub.power(ch) else 'off'} "
+            f"data={'on' if hub.data(ch) else 'off'} "
+            f"{hub.voltage_mv(ch)} mV {hub.current_ma(ch)} mA location={location or '-'}"
+        )
+    return 0
+
+
+@contextlib.contextmanager
+def _signals_as_interrupt() -> Iterator[None]:
+    """Turn SIGTERM and SIGHUP (an SSH drop) into Ctrl-C, so a power switch is undone."""
+
+    def raise_interrupt(*_: object) -> None:
+        raise KeyboardInterrupt
+
+    previous: dict[signal.Signals, Any] = {}
+    try:
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            previous[sig] = signal.signal(sig, raise_interrupt)
+    except ValueError:  # not the main thread: no handler can be installed
+        pass
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def _hub_map(args: argparse.Namespace, hub: Any, serial: str, map_path: Path) -> int:
+    from serial.tools import list_ports
+
+    from . import hub as hub_mod
+    from . import hub_map
+
+    if not args.force and hub_map.job_running(args.status_file):
+        ui.warn("a job is running on the bench; wait for it, or pass --force")
+        return 1
+    hub_map.ensure_writable(map_path)  # before any power is cut
+    try:
+        previous = hub_map.load(map_path)
+    except config.ConfigError as e:
+        ui.warn(f"{e}; learning a new map")
+        previous = None
+    ui.warn(
+        "this switches every powered channel off for a few seconds; boards on the hub restart "
+        "and lose `serve`'s verified state (probe them again)"
+    )
+    with _signals_as_interrupt():
+        learned = hub_map.learn(hub, serial, list_ports.comports, previous=previous)
+    for ch, location in sorted(learned.channels.items()):
+        print(f"ch{ch} -> {location or 'unmapped'}")
+    unmapped = [f"ch{ch}" for ch in hub_mod.CHANNELS if learned.channels.get(ch) is None]
+    if len(unmapped) == len(hub_mod.CHANNELS):
+        raise hub_map.HubMapError("no channel could be mapped; nothing saved")
+    if unmapped:
+        ui.warn(f"unmapped: {', '.join(unmapped)} (empty, or off while learning)")
+    hub_map.save(map_path, learned)
+    ui.info(f"saved {map_path}")
+    return 0
+
+
+def _hub_measure(args: argparse.Namespace, hub: Any) -> int:
+    from . import hub as hub_mod
+
+    samples = hub.measure(args.channel, args.seconds)
+    summary = hub_mod.summarize(samples, args.seconds)
+    volts = [s.voltage_mv for s in samples if s.voltage_mv is not None]
+    print(f"samples {summary.n} ({summary.rate_hz:.0f}/s)")
+    print(f"current mA min={summary.min_ma} mean={summary.mean_ma:.1f} max={summary.max_ma}")
+    if volts:
+        print(f"voltage mV min={min(volts)} max={max(volts)}")
+    return 0
+
+
+def _cmd_hub(args: argparse.Namespace) -> int:
+    from . import hub as hub_mod
+
+    try:
+        hub, serial, map_path = _hub_open(args)
+        with hub:
+            if args.action == "status":
+                return _hub_status(hub, serial, map_path)
+            if args.action == "map":
+                return _hub_map(args, hub, serial, map_path)
+            if args.action == "measure":
+                return _hub_measure(args, hub)
+            if args.action == "power":
+                if args.state == "cycle":
+                    with _signals_as_interrupt():
+                        hub.cycle(args.channel)
+                else:
+                    hub.set_power(args.channel, args.state == "on")
+            else:
+                hub.set_data(args.channel, args.state == "on")
+            ui.info(f"channel {args.channel} {args.action} {args.state}")
+            return 0
+    except hub_mod.HubError as e:
+        ui.warn(str(e))
+        return 1
+    except KeyboardInterrupt:
+        print()
+        ui.warn("aborted")
+        return 130
+
+
+def _add_hub(sub: Any) -> None:
+    from .hub import CHANNELS
+
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--port", help="the hub's control port (default: find it by USB id)")
+    common.add_argument("--serial", help="USB serial number, when several hubs are attached")
+    common.add_argument("--map", type=Path, metavar="PATH", help="the channel map file")
+    hub = sub.add_parser("hub", help="control a SmartUSBHub: power, data lines, current")
+    actions = hub.add_subparsers(dest="action", required=True)
+    actions.add_parser("status", parents=[common], help="firmware, and each channel's state")
+    learn = actions.add_parser(
+        "map", parents=[common], help="learn which channel feeds which USB location"
+    )
+    learn.add_argument("--force", action="store_true", help="map even while a job runs")
+    learn.add_argument(
+        "--status-file",
+        type=Path,
+        default=STATUS_FILE,
+        metavar="PATH",
+        help="the file `serve --status-file` keeps (default: %(default)s)",
+    )
+    channel = {"type": int, "choices": CHANNELS, "help": "hub channel, 1..4"}
+    power = actions.add_parser("power", parents=[common], help="switch a channel's power")
+    power.add_argument("channel", **channel)
+    power.add_argument("state", choices=("on", "off", "cycle"))
+    data = actions.add_parser("data", parents=[common], help="switch a channel's data lines")
+    data.add_argument("channel", **channel)
+    data.add_argument("state", choices=("on", "off"))
+    measure = actions.add_parser("measure", parents=[common], help="sample a channel's current")
+    measure.add_argument("channel", **channel)
+    measure.add_argument("--seconds", type=_positive_seconds, default=5.0, metavar="SECONDS")
+    hub.set_defaults(func=_cmd_hub)
 
 
 def _add_bench(p: argparse.ArgumentParser) -> None:
@@ -307,8 +489,7 @@ def main(argv: list[str] | None = None) -> int:
     kiosk.add_argument(
         "--status-file",
         type=Path,
-        # the same path as in the serve and display unit templates under deploy/ansible/roles
-        default=Path("/run/rustyfarian-bench/status.json"),
+        default=STATUS_FILE,
         metavar="PATH",
         help="the file `serve --status-file` keeps (default: %(default)s)",
     )
@@ -339,6 +520,7 @@ def main(argv: list[str] | None = None) -> int:
     kiosk.add_argument("--png-dir", type=Path, help="also save each screen drawn there as a PNG")
     kiosk.set_defaults(func=_cmd_kiosk)
 
+    _add_hub(sub)
     sub.add_parser("list", help="list scenarios").set_defaults(func=_cmd_list)
     sub.add_parser("detect", help="probe connected boards").set_defaults(func=_cmd_detect)
 

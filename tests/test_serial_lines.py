@@ -1,19 +1,24 @@
 from __future__ import annotations
 
+import os
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import serial
 
-from rustyfarian_bench import runner, serial_lines
+from rustyfarian_bench import runner, serial_lines, ui
 from rustyfarian_bench.config import BenchConfig, Board, ResetMode, Scenario, Step
 from rustyfarian_bench.device import Device
+from rustyfarian_bench.identity import BoardIdentity, Resolver
 from rustyfarian_bench.serial_lines import DOWNLOAD_HINT, SerialLines, download_hint
 from rustyfarian_bench.steps import StepResult, run_step
 
-from .fakes import FakeSerialWorld, ScriptItem, shrink_sleep, wait_until
+from .fakes import FakeSerialWorld, ListedPort, ScriptItem, shrink_sleep, wait_until
 
 PORT = "/dev/fake-port"
 
@@ -471,3 +476,454 @@ def test_a_banner_after_the_port_re_enumerated_is_still_not_in_the_first_window(
         back.join()
     assert len(world.opened) >= 2
     assert result.ok, result.detail
+
+
+# -- hub steps: expected outages and following the port ------------------------------------------
+
+
+def lost_world(gate: threading.Event, *then: list[ScriptItem]) -> FakeSerialWorld:
+    """A world whose port vanishes once the test opens `gate`; `then` are the later opens."""
+    world = FakeSerialWorld(present=False)
+    world.paths.add(PORT)
+    world.scripts.extend([gate_then(gate, unplug(world)), *then])
+    return world
+
+
+def link_is_down(sl: SerialLines) -> bool:
+    return sl._outages[-1][1] is None
+
+
+def test_an_expected_outage_is_not_a_lost_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = threading.Event()
+    with make(tmp_path, monkeypatch, lost_world(gate)) as sl:
+        t0 = time.monotonic()
+        sl.set_expected_outage(True)
+        gate.set()
+        assert wait_until(lambda: link_is_down(sl))
+        assert not sl.link_lost_since(t0)
+
+
+def test_the_same_outage_unexpected_is_a_lost_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = threading.Event()
+    with make(tmp_path, monkeypatch, lost_world(gate)) as sl:
+        t0 = time.monotonic()
+        gate.set()
+        assert wait_until(lambda: sl.link_lost_since(t0))
+
+
+def test_ending_the_expected_outage_starts_the_grace_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(serial_lines, "RESET_GRACE", 0.3)
+    gate = threading.Event()
+    with make(tmp_path, monkeypatch, lost_world(gate)) as sl:
+        t0 = time.monotonic()
+        sl.set_expected_outage(True)
+        gate.set()
+        assert wait_until(lambda: link_is_down(sl))
+        sl.set_expected_outage(False)
+        assert not sl.link_lost_since(t0)  # still booting: inside the grace
+        assert wait_until(lambda: sl.link_lost_since(t0))  # the board never came back
+
+
+def test_a_board_back_inside_the_grace_is_not_a_loss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(serial_lines, "RESET_GRACE", 5.0)
+    gate = threading.Event()
+    world = lost_world(gate, [b"boot\n"])
+    with make(tmp_path, monkeypatch, world) as sl:
+        t0 = time.monotonic()
+        sl.set_expected_outage(True)
+        gate.set()
+        assert wait_until(lambda: link_is_down(sl))
+        sl.set_expected_outage(False)
+        world.paths.add(PORT)  # the board is powered again
+        assert sl.get(2.0) == "boot"
+        assert not sl.link_lost_since(t0)
+
+
+def test_ending_the_expected_outage_drops_the_lines_queued_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = threading.Event()
+    world = FakeSerialWorld(gate_then(gate, b"old\n"))
+    with make(tmp_path, monkeypatch, world) as sl:
+        gate.set()
+        assert wait_until(lambda: not sl._queue.empty())
+        sl.set_expected_outage(True)
+        sl.set_expected_outage(False)
+        assert sl.get(0.05) is None
+
+
+def test_ending_the_expected_outage_without_drain_keeps_the_queued_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = threading.Event()
+    world = FakeSerialWorld(gate_then(gate, b"banner\n"))
+    with make(tmp_path, monkeypatch, world) as sl:
+        gate.set()
+        assert wait_until(lambda: not sl._queue.empty())
+        sl.set_expected_outage(True)
+        sl.set_expected_outage(False, drain=False)
+        assert sl.get(2.0) == "banner"
+
+
+def test_ending_the_expected_outage_without_drain_still_starts_the_grace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(serial_lines, "RESET_GRACE", 0.3)
+    gate = threading.Event()
+    with make(tmp_path, monkeypatch, lost_world(gate)) as sl:
+        t0 = time.monotonic()
+        sl.set_expected_outage(True)
+        gate.set()
+        assert wait_until(lambda: link_is_down(sl))
+        sl.set_expected_outage(False, drain=False)
+        assert not sl.link_lost_since(t0)  # inside the grace
+        assert wait_until(lambda: sl.link_lost_since(t0))  # the board never came back
+
+
+NEW_PORT = "/dev/fake-port-moved"
+BOARD_LOCATION = "1-1.1"
+
+
+class ScriptedIdentity(Resolver):
+    """An identity that answers `follow()` from a function and trusts the names `trusted` allows."""
+
+    def __init__(
+        self,
+        follow_to: Callable[[], str | None],
+        trusted: Callable[[str], bool] = lambda tty: True,
+    ) -> None:
+        super().__init__(BoardIdentity("s3", "esp32s3", location=BOARD_LOCATION))
+        self._follow_to = follow_to
+        self._trusted = trusted
+
+    def follow(self) -> str | None:
+        return self._follow_to()
+
+    def trust(self, tty: str) -> bool:
+        return self._trusted(tty)
+
+
+def following(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    world: FakeSerialWorld,
+    resolver: Callable[[], str | None] | None,
+    trusted: Callable[[str], bool] = lambda tty: True,
+) -> SerialLines:
+    """A reader whose port never exists; `PORT_FOLLOW_AFTER` is shortened for the test.
+
+    `resolver` is what the board's identity answers to `follow()`; None gives no identity.
+    """
+    shrink_sleep(monkeypatch)
+    world.install(monkeypatch)
+    monkeypatch.setattr(serial_lines, "PORT_FOLLOW_AFTER", 0.3)
+    monkeypatch.setattr(serial_lines, "FIRST_OPEN_WAIT", 0.05)
+    identity = None if resolver is None else ScriptedIdentity(resolver, trusted)
+    return SerialLines(PORT, tmp_path / "run.log", echo=False, reset="none", identity=identity)
+
+
+def test_the_port_is_followed_after_a_short_while_not_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = FakeSerialWorld([b"moved\n"], present=False)
+    world.paths.add(NEW_PORT)
+    asked: list[float] = []
+    infos: list[str] = []
+    monkeypatch.setattr(ui, "info", infos.append)
+
+    def resolver() -> str | None:
+        asked.append(time.monotonic())
+        return NEW_PORT
+
+    t_start = time.monotonic()
+    with following(tmp_path, monkeypatch, world, resolver) as sl:
+        assert asked == []  # not asked while the port has only just gone
+        assert sl.get(3.0) == "moved"
+    assert min(asked) - t_start >= 0.3
+    assert world.opened[0].port == NEW_PORT
+    assert f"port moved: {PORT} → {NEW_PORT}" in infos
+
+
+def test_a_resolver_answer_that_does_not_exist_is_not_followed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = FakeSerialWorld(present=False)
+    asked: list[int] = []
+
+    def resolver() -> str | None:
+        asked.append(1)
+        return "/dev/fake-ghost"
+
+    with following(tmp_path, monkeypatch, world, resolver):
+        assert wait_until(lambda: bool(asked))
+    assert world.opened == []
+
+
+def test_a_resolver_that_finds_nothing_leaves_the_reader_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = FakeSerialWorld(present=False)
+    asked: list[int] = []
+
+    def resolver() -> str | None:
+        asked.append(1)
+        return None
+
+    with following(tmp_path, monkeypatch, world, resolver) as sl:
+        assert wait_until(lambda: bool(asked))
+        assert sl.port == PORT
+    assert world.opened == []
+
+
+def test_without_a_resolver_the_port_is_never_followed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = FakeSerialWorld([b"moved\n"], present=False)
+    world.paths.add(NEW_PORT)
+    with following(tmp_path, monkeypatch, world, None) as sl:
+        threading.Event().wait(0.5)  # well past the follow time
+        assert sl.port == PORT
+    assert world.opened == []
+
+
+def test_a_port_that_comes_back_under_its_own_name_stays_while_the_resolver_names_a_ghost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = FakeSerialWorld([b"home\n"], present=False)
+    timer = threading.Timer(0.1, world.paths.add, args=(PORT,))
+    sl = following(tmp_path, monkeypatch, world, lambda: NEW_PORT)  # NEW_PORT does not exist
+    timer.start()
+    try:
+        with sl:
+            assert sl.get(2.0) == "home"
+    finally:
+        timer.join()
+    assert world.opened[0].port == PORT
+
+
+def test_the_follow_time_is_three_seconds() -> None:
+    assert serial_lines.PORT_FOLLOW_AFTER == 3.0
+
+
+def test_the_port_is_followed_even_when_the_old_name_still_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a freed name may belong to another board by now: the resolver knows where this one is
+    world = FakeSerialWorld([b"moved\n"], present=False)
+    world.paths.update({PORT, NEW_PORT})
+    infos: list[str] = []
+    monkeypatch.setattr(ui, "info", infos.append)
+
+    # the old name exists, but the identity says it is no longer the board's
+    with following(tmp_path, monkeypatch, world, lambda: NEW_PORT, lambda tty: tty != PORT) as sl:
+        assert sl.get(3.0) == "moved"
+        assert sl.current_port == NEW_PORT
+    assert world.opened[0].port == NEW_PORT
+    assert f"port moved: {PORT} → {NEW_PORT}" in infos
+
+
+def test_a_resolver_that_names_the_same_board_twin_does_not_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = FakeSerialWorld([b"here\n"], present=False)
+    world.paths.add(PORT)
+
+    with following(tmp_path, monkeypatch, world, lambda: PORT) as sl:
+        assert sl.get(3.0) == "here"
+        assert sl.current_port == PORT
+    assert world.opened[0].port == PORT
+
+
+def located(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    world: FakeSerialWorld,
+    where: dict[str, str | None],
+    lister_calls: list[int] | None = None,
+    stat: Callable[[str], os.stat_result] | None = None,
+) -> SerialLines:
+    """A reader for PORT whose board sits at BOARD_LOCATION; `where` says what each tty is on now.
+
+    The identity lists ports from `where` (a tty missing from it, or with no location, is not
+    listed), counting each listing in `lister_calls`.
+    """
+    shrink_sleep(monkeypatch)
+    world.install(monkeypatch)
+    monkeypatch.setattr(serial_lines, "FIRST_OPEN_WAIT", 0.05)
+    monkeypatch.setattr(serial_lines, "_FOLLOW_EVERY", 0.2)  # the real 1 s would slow the test
+
+    def lister() -> list[ListedPort]:
+        if lister_calls is not None:
+            lister_calls.append(1)
+        return [ListedPort(p, location=loc) for p, loc in where.items() if loc]
+
+    ident = BoardIdentity("s3", "esp32s3", location=BOARD_LOCATION, tty=PORT, confirmed=True)
+    resolver = Resolver(ident, lister=lister, sleep=lambda s: None)
+    if stat is None:
+        return SerialLines(PORT, tmp_path / "run.log", echo=False, reset="none", identity=resolver)
+    return SerialLines(
+        PORT, tmp_path / "run.log", echo=False, reset="none", identity=resolver, stat=stat
+    )
+
+
+def _node_stat(node: list[int]) -> Callable[[str], os.stat_result]:
+    """A `stat` whose device node is `node[0]`; edit the list to swap the node under the name."""
+
+    def stat(path: str) -> os.stat_result:
+        return cast("os.stat_result", SimpleNamespace(st_dev=1, st_ino=node[0]))
+
+    return stat
+
+
+def test_a_port_that_keeps_failing_to_open_is_trusted_by_its_node_not_listed_every_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Every open fails at once and sleeps are shrunk to ~1 ms: without reusing the answer for
+    # the same device node the USB ports would be listed on every one of these attempts.
+    world = FakeSerialWorld(*[serial.SerialException("busy")] * 2000, present=False)
+    world.paths.add(PORT)
+    listings: list[int] = []
+    stat = _node_stat([42])
+
+    with located(tmp_path, monkeypatch, world, {PORT: BOARD_LOCATION}, listings, stat):
+        assert wait_until(lambda: len(world.opened) >= 30)  # it keeps retrying
+    assert 1 <= len(listings) <= 3
+
+
+def test_a_port_that_keeps_failing_to_open_without_a_readable_node_is_asked_every_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # no node to recognise the name by: a True answer is never reused
+    world = FakeSerialWorld(*[serial.SerialException("busy")] * 2000, present=False)
+    world.paths.add(PORT)
+    listings: list[int] = []
+
+    def no_stat(path: str) -> os.stat_result:
+        raise FileNotFoundError(path)
+
+    with located(tmp_path, monkeypatch, world, {PORT: BOARD_LOCATION}, listings, no_stat):
+        assert wait_until(lambda: len(world.opened) >= 30)
+        opened = len(world.opened)
+    assert len(listings) >= opened
+
+
+def test_a_node_replaced_under_the_same_name_is_trusted_afresh_and_not_opened_if_foreign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = FakeSerialWorld(*[serial.SerialException("busy")] * 5000, present=False)
+    world.paths.add(PORT)
+    where: dict[str, str | None] = {PORT: BOARD_LOCATION}
+    listings: list[int] = []
+    node = [42]
+
+    with located(tmp_path, monkeypatch, world, where, listings, _node_stat(node)):
+        assert wait_until(lambda: len(world.opened) >= 10)  # trusted, and failing to open
+        before = len(listings)
+        where[PORT] = "1-1.9"  # another board takes the name ...
+        node[0] = 43  # ... as a new device node
+        assert wait_until(lambda: len(listings) > before)  # the identity was asked again
+        threading.Event().wait(0.1)  # let an attempt already under way finish
+        opened = len(world.opened)
+        threading.Event().wait(0.3)
+        assert len(world.opened) == opened  # no further open of the other board's tty
+
+
+def test_a_name_taken_by_another_board_is_not_opened_until_the_boards_own_tty_is_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = FakeSerialWorld([b"mine\n"], present=False)
+    world.paths.update({PORT, NEW_PORT})
+    where: dict[str, str | None] = {PORT: "1-1.9"}  # PORT is another board's; ours is not listed
+    listings: list[int] = []
+    infos: list[str] = []
+    monkeypatch.setattr(ui, "info", infos.append)
+    sl = located(tmp_path, monkeypatch, world, where, listings)
+    with sl:
+        assert wait_until(lambda: len(listings) >= 2)  # it keeps asking, and waiting
+        assert world.opened == []  # it did not open the other board's port
+        assert sl.current_port == PORT
+
+        where[NEW_PORT] = BOARD_LOCATION  # the board shows up under its own tty
+        assert sl.get(3.0) == "mine"
+        assert sl.current_port == NEW_PORT
+    assert [w.port for w in world.opened] == [NEW_PORT]
+    assert f"port moved: {PORT} → {NEW_PORT}" in infos
+
+
+# -- one identity per board: the reader never opens a tty that is not the board's ---------------
+
+
+def test_a_name_that_returns_on_another_board_is_not_opened_in_its_first_moments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The board's tty goes and, within a second, its name is back: on another board. A trust
+    # answer remembered from before the loss must not let the reader open (and reset) it.
+    where: dict[str, str | None] = {PORT: BOARD_LOCATION}
+    world = FakeSerialWorld(present=False)
+    world.paths.add(PORT)
+
+    def vanish() -> None:
+        world.paths.discard(PORT)
+        where[PORT] = "1-1.9"  # another board takes the name
+
+    world.scripts.append([vanish])
+    with located(tmp_path, monkeypatch, world, where) as sl:
+        assert wait_until(lambda: link_is_down(sl))
+        world.paths.add(PORT)  # the name is listed again, on the other board
+        assert not wait_until(lambda: len(world.opened) >= 2, 0.3)
+    assert [w.port for w in world.opened] == [PORT]  # only the first, genuine open
+
+
+def test_wait_connected_is_false_for_a_board_that_never_returns_once_the_grace_is_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(serial_lines, "RESET_GRACE", 0.3)
+    gate = threading.Event()
+    with make(tmp_path, monkeypatch, lost_world(gate)) as sl:
+        sl.set_expected_outage(True)
+        gate.set()
+        assert wait_until(lambda: link_is_down(sl))
+        sl.set_expected_outage(False)
+        started = time.monotonic()
+
+        assert not sl.wait_connected()
+        assert time.monotonic() - started <= 0.3 + 0.25  # the grace, not longer
+
+
+def test_wait_connected_is_true_once_the_board_returns_inside_the_grace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(serial_lines, "RESET_GRACE", 5.0)
+    gate = threading.Event()
+    world = lost_world(gate, [b"boot\n"])
+    with make(tmp_path, monkeypatch, world) as sl:
+        sl.set_expected_outage(True)
+        gate.set()
+        assert wait_until(lambda: link_is_down(sl))
+        sl.set_expected_outage(False)
+        threading.Timer(0.1, world.paths.add, [PORT]).start()  # the board is powered again
+
+        assert sl.wait_connected()
+
+
+def test_wait_connected_is_true_at_once_while_an_outage_is_expected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(serial_lines, "RESET_GRACE", 5.0)
+    gate = threading.Event()
+    with make(tmp_path, monkeypatch, lost_world(gate)) as sl:
+        sl.set_expected_outage(True)
+        gate.set()
+        assert wait_until(lambda: link_is_down(sl))
+        started = time.monotonic()
+
+        assert sl.wait_connected()
+        assert time.monotonic() - started < 0.2

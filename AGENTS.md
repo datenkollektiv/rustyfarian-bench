@@ -10,10 +10,10 @@ Consumer repos describe boards and checks as TOML under `bench/`; this tool buil
 
 ## Architecture
 
-- `cli.py` — `run`, `list`, `detect`, `submit`, `boards`, `flash`, `serve`, `kiosk` subcommands (entry point `rustyfarian-bench`).
+- `cli.py` — `run`, `list`, `detect`, `submit`, `boards`, `flash`, `serve`, `kiosk`, `hub` subcommands (entry point `rustyfarian-bench`).
 - `ui.py` — terminal output and prompts.
 - `config.py` — loads `bench/bench.toml`, the optional git-ignored `bench/bench.local.toml` (per-machine `mac`, `usb_id`, `usb_serial`, `baud`) and `bench/<board>/*.toml` scenarios.
-- `device.py` — polls serial ports and asks `espflash board-info` which chip answers.
+- `device.py` — polls serial ports and asks `espflash board-info` which chip answers; skips a SmartUSBHub control port.
 - `serial_lines.py` — background pyserial reader that reopens the port across USB re-enumeration.
 - `steps.py` — judges `expect` / `duration` / `confirm` steps against the line stream.
 - `commands.py` — runs a host command (setup, teardown, `run` hooks) to completion in its own process group; POSIX only.
@@ -29,6 +29,10 @@ Consumer repos describe boards and checks as TOML under `bench/`; this tool buil
 - `client.py` — `submit`: builds the image, uploads it with the scenario over `urllib` and polls for the verdict; `boards` lists and probes the host's boards; `flash` uploads an image for one board.
 - `status.py` — stdlib-only kiosk status file: the small world-readable JSON record `serve` writes and the panel reads.
 - `kiosk.py` — paints the status record onto the SPI panel's framebuffer; needs the `kiosk` extra (Pillow).
+- `hub.py` — stdlib + pyserial SmartUSBHub client: the fixed 6/7-byte frames, power, data, voltage, current, polling.
+- `hub_map.py` — learns which USB location sits behind each hub channel and stores it in `hub-map.toml`.
+- `identity.py` — one identity per board (MAC, USB location, confirmed tty) and the resolver that every flash, hook, prompt, teardown and the serial reader ask for a port.
+- `hubsteps.py` — a run's hub actions: `power`/`data` switches, the restore at the end, the `current` sampler thread, its judging and the `.current<N>.csv`.
 - `kiosk_layout.py`, `kiosk_sleep.py`, `kiosk_touch.py` — stdlib-only screens as drawing primitives, idle bookkeeping and the evdev touch reader.
 
 ## Development Workflow

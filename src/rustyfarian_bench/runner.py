@@ -7,14 +7,14 @@ import os
 import re
 import subprocess
 import time
-from collections.abc import Callable
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from . import device, ui
+from . import device, serial_lines, ui
 from .commands import CommandRecord, run_command
 from .config import (
     PROBE_FIELDS,
@@ -28,6 +28,9 @@ from .config import (
     render_prompt,
     resolve,
 )
+from .hub import HubError
+from .hubsteps import CurrentSampler, HubSteps, judge_current, write_current_csv
+from .identity import BoardIdentity, Resolver, still_fits
 from .probe_lines import ProbeLines
 from .serial_lines import LineSource, SerialLines
 from .steps import GuardedLines, SerialRejected, StepResult, run_step
@@ -110,11 +113,20 @@ class Session:
         *,
         open_probe: Callable[..., ProbeLines] = ProbeLines,
         run_command: Callable[..., CommandRecord] = run_command,
+        open_hub: Callable[[str], HubSteps] | None = None,
     ):
         self.cfg = cfg
         self.opts = opts
         self.open_probe = open_probe  # (argv, cwd, log_path) -> a probe step's line source
         self.run_command = run_command  # (argv, cwd, log_path, timeout) -> how it went
+        self.open_hub: Callable[[str], HubSteps] = open_hub or HubSteps  # port -> hub actions
+        # One identity per board key: the one place a board's port, MAC and USB location live.
+        self._ids: dict[str, BoardIdentity] = {}
+        self._resolvers: dict[str, Resolver] = {}
+        # the current example's board, once its USB location is known
+        self._resolver: Resolver | None = None
+        self._hubsteps: HubSteps | None = None  # the current example's, if it has hub steps
+        self._hub_warnings: list[str] = []
         self.device: device.Device | None = None
         self.results: list[ExampleResult] = []
         self.stopped = (
@@ -168,48 +180,49 @@ class Session:
 
     def _still_fits(self, board: Board, d: device.Device) -> bool:
         """Whether the cached device can serve `board` without looking for it again."""
-        if not (os.path.exists(d.port) and device.matches(board, d)):
-            return False
-        # An undetected board has no MAC, so a matching chip proves nothing: two
-        # same-chip boards would share a port. Only the port it was found by counts.
-        if board.detect:
-            return d.mac is not None  # found by espflash, not by port or USB identity
-        if self.opts.port is not None:
-            return d.port == self.opts.port
-        if board.usb_id is not None:
-            # The same rule as `wait_for_usb`: exactly one match, or ask which one.
-            return device.usb_ports(board.usb_id, board.usb_serial) == [d.port]
-        return False
+        return still_fits(board, self.opts, d, os.path.exists)
+
+    def resolver_for(self, board: Board) -> Resolver:
+        """The resolver of `board`'s identity, created on first use (one identity per board)."""
+        resolver = self._resolvers.get(board.key)
+        if resolver is None:
+            ident = BoardIdentity(board.key, device.normalize_chip(board.chip))
+            self._ids[board.key] = ident
+            resolver = self._resolvers[board.key] = Resolver(
+                ident,
+                fits=lambda b, o, d: self._still_fits(b, d),
+                usb_id=board.usb_id,
+                usb_serial=board.usb_serial,
+            )
+        return resolver
 
     def _device_for(self, scenario: Scenario) -> device.Device:
-        d = self.device
-        if d and self._still_fits(scenario.board, d):
-            return d
-        if scenario.board.detect:
-            self.device = device.wait_for(
-                scenario.board,
-                self.opts.port,
-                timeout=self.opts.detect_timeout,
-                unique=self.opts.unique_board,
-            )
-        else:
-            self.device = self._undetected(scenario)
-        return self.device
-
-    def _undetected(self, scenario: Scenario) -> device.Device:
-        """A board with `detect = false`: found by its `usb_id`, else `--port` is required.
-
-        Never runs espflash. A lone attached port is no proof of which board it is,
-        so nothing is guessed; a USB identity is.
-        """
         board = scenario.board
-        port = self.opts.port
-        if port is None and board.usb_id is not None:
-            return device.wait_for_usb(board, timeout=self.opts.detect_timeout)
-        if port is None:
-            raise device.PortRequired(f"{board.name} cannot be detected; pick its port with --port")
-        ui.info(f"Using {port} for {board.name} (not detected: {board.chip})")
-        return device.Device(port=port, chip=device.normalize_chip(board.chip), mac=None)
+        resolver = self.resolver_for(board)
+        d = self.device
+        ident = resolver.ident
+        if (
+            board.detect
+            and ident.location is None
+            and not ident.pinned
+            and any(s.hub_action for s in steps_for(scenario, self.opts.mode))
+        ):
+            # A hub example reads the board's location before its flash. The cached tty may
+            # belong to another board by now (names swap), or the cache may be another board
+            # key's device: probe once first, for the MAC when one is known.
+            if ident.mac is not None:
+                resolver.unconfirm()
+            else:
+                d = None
+        if ident.location is None and not ident.pinned:
+            # No location learned, no MAC pinned: the old single-slot cache decides, byte for byte.
+            if d is not None and self._still_fits(board, d):
+                resolver.learned(d)
+                self.device = d
+                return d
+            resolver.note_missing()  # the board's own earlier device is not looked at here
+        self.device = resolver.confirm(board, self.opts)
+        return self.device
 
     @staticmethod
     def _plan(scenario: Scenario, first_example: str | None) -> tuple[tuple[str, ...], list[str]]:
@@ -282,6 +295,9 @@ class Session:
             mode=self.opts.mode,
         )
         ui.heading(f"{scenario.board.key}/{scenario.name}: {example}")
+        self._hubsteps = None
+        self._hub_warnings = []
+        self._resolver = None
         try:
             self._run_example(scenario, example, stamp, r)
         except KeyboardInterrupt:
@@ -302,9 +318,77 @@ class Session:
         except Exception as e:  # any other failure must still leave a recorded row
             r.verdict, r.detail = "error", f"{type(e).__name__}: {e}"
             ui.warn(f"error: {r.detail}")
-        self._teardown(scenario, example, stamp, r)
+        finally:
+            # Normally done inside `_run_example`, before the serial reader's slow exit; this
+            # catches a second signal that interrupted the handlers above. Runs once.
+            self._restore_hub()
+        if self._hub_warnings:
+            r.detail += "; hub restore: " + "; ".join(self._hub_warnings)
+        try:
+            self._teardown(scenario, example, stamp, r)
+        except Exception as e:  # built not to raise; a bug there must not lose the result row
+            r.detail += f"; teardown failed: {type(e).__name__}: {e}"
+            ui.warn(f"teardown failed: {type(e).__name__}: {e}")
         self._record(scenario, r)
         return r
+
+    @contextmanager
+    def _hub_guard(self, r: ExampleResult, lines: SerialLines, follows: bool) -> Iterator[None]:
+        """On leaving the example's steps: restore the hub, and take over a followed port name.
+
+        Entered inside the `SerialLines` block, so it runs before the reader's slow exit
+        (up to 2 s) and `serve`'s SIGKILL cannot overtake the restore.
+        """
+        hubsteps = self._hubsteps
+        resolver = self._resolver
+        try:
+            yield
+        finally:
+            # read before `_restore_hub` discards the HubSteps
+            touched = hubsteps is not None and bool(hubsteps.touched)
+            if resolver is not None and touched:
+                # the hub cut the board: its old port name may belong to another board now
+                resolver.unconfirm()
+                self.device = None  # the single-slot cache must not outlive the cut
+            self._restore_hub()
+            moved = False
+            if follows:
+                before = r.port
+                r.port = getattr(lines, "current_port", r.port)
+                moved = r.port != before
+            if resolver is not None and moved:
+                resolver.unconfirm()
+                self.device = None
+            if resolver is not None and touched and resolver.ident.location is not None:
+                found = resolver.current_tty(wait=True)
+                if found is not None:
+                    r.port = found
+                else:
+                    self._hub_warnings.append(
+                        "the board's port did not return after the restore; "
+                        "teardown commands that need {port} are skipped"
+                    )
+
+    def _restore_hub(self) -> None:
+        """Switch the channels the example touched back on; never raises, keeps the verdict.
+
+        Warnings are collected for `run_example`, which adds them to the result detail.
+        """
+        hubsteps, self._hubsteps = self._hubsteps, None
+        if hubsteps is None:
+            return
+        try:
+            warnings = hubsteps.restore()
+        except KeyboardInterrupt:
+            ui.progress_done()
+            print()
+            self.stopped = True
+            warnings = ["restore interrupted; check `hub status`"]
+        except Exception as e:  # restore is built not to raise; a bug must not hide the result
+            warnings = [f"restore failed: {type(e).__name__}: {e}"]
+        for w in warnings:
+            ui.warn(f"hub: {w}")
+        self._hub_warnings.extend(warnings)
 
     def _log_path(self, scenario: Scenario, example: str, stamp: datetime) -> Path:
         return self.cfg.board_dir(scenario.board) / "logs" / f"{example}-{stamp:%Y%m%d-%H%M%S}.log"
@@ -369,9 +453,33 @@ class Session:
                     r.teardown.append(CommandRecord(command, None, 0.0, error=text, log=shown))
                     ui.warn(f"teardown: {' '.join(command)}: {text}")
                     continue
+                port = r.port
+                resolver = self._resolvers.get(scenario.board.key)
+                wants_port = "port" in placeholders(command)
+                if wants_port and resolver is not None and resolver.ident.location is not None:
+                    try:
+                        port = resolver.current_tty(wait=False)  # only a tty confirmed there
+                    except Exception as e:  # a failing USB listing must not lose the result
+                        text = (
+                            "teardown command skipped: the board's port could not be looked up "
+                            f"({type(e).__name__}: {e}): {' '.join(command)}"
+                        )
+                        r.teardown.append(CommandRecord(command, None, 0.0, error=text, log=shown))
+                        r.detail += f"; {text}"
+                        ui.warn(text)
+                        continue
+                if wants_port and port is None:
+                    text = (
+                        "teardown command skipped: the board's port was not confirmed "
+                        f"after the restore: {' '.join(command)}"
+                    )
+                    r.teardown.append(CommandRecord(command, None, 0.0, error=text, log=shown))
+                    r.detail += f"; {text}"
+                    ui.warn(text)
+                    continue
                 argv = [
                     part.format(
-                        port=r.port,
+                        port=port,
                         chip=r.chip,
                         mac=r.mac,
                         example=example,
@@ -409,17 +517,54 @@ class Session:
             return
 
         d = self._device_for(scenario)
+        resolver = self.resolver_for(board)
+        # Before any hub work, and before the result names the port: nothing is learned from,
+        # flashed to or torn down on a port that is refused (teardown skips `{port}` then).
+        try:
+            resolver.check_before_flash(board, d.port)
+        except device.PortRequired:
+            resolver.note_missing()  # a refused tty must not stay the board's confirmed one
+            self.device = None
+            raise
         r.port, r.chip, r.mac = d.port, d.chip, d.mac
+
+        selected = steps_for(scenario, self.opts.mode)
+        hubsteps: HubSteps | None = None
+        if any(s.hub_action for s in selected):
+            hubsteps = self._hubsteps = self.open_hub(d.port)
+            resolver.lister, resolver.sleep = hubsteps.lister, hubsteps.sleep
+            hubsteps.identity = resolver
+            # Read before the flash: boards may trade tty names while they re-enumerate, and
+            # the location read afterwards could be another board's.
+            if (location := hubsteps.location) is None:
+                resolver.forget_location()  # an old location must not stand in for this one
+            else:
+                resolver.learn_location(location)
 
         if not _run(self.cfg.flash_for(board), self.opts.repo, example=example, port=d.port):
             r.verdict, r.detail = "fail", "flash failed"
             return
 
+        extra: dict[str, Any] = {}
+        if resolver.ident.location is not None:
+            # a native-USB board may come back under another tty name: follow its location
+            tty = resolver.current_tty(wait=True)
+            if tty is None:
+                r.verdict, r.detail = "fail", "the board did not return after flashing"
+                return
+            d = self.device = replace(d, port=tty)
+            r.port = tty
+            if hubsteps is not None:
+                hubsteps.port = tty
+            self._resolver = resolver
+            extra["identity"] = resolver
         log = self._log_path(scenario, example, stamp)
         r.log = str(log.relative_to(self.opts.repo))
         # Resets into the app on open, as the board's `reset` says.
-        with SerialLines(d.port, log, baud=board.baud, reset=board.reset) as lines:
-            selected = steps_for(scenario, self.opts.mode)
+        with (
+            SerialLines(d.port, log, baud=board.baud, reset=board.reset, **extra) as lines,
+            self._hub_guard(r, lines, "identity" in extra),
+        ):
             chosen = {id(s) for s in selected}
             total = len(selected)
             captured: dict[str, str] = {}  # named groups matched so far, for `(?P=name)`
@@ -439,13 +584,25 @@ class Session:
                 # What a prompt, a probe or a run may use: only values that exist. A capture
                 # never stands in for a reserved name, so an unknown `{mac}` stays unknown.
                 subst = {k: v for k, v in captured.items() if k not in PROBE_FIELDS}
-                subst |= {"port": d.port, "example": example, "board": board.key, "chip": d.chip}
+                port_now = getattr(lines, "current_port", d.port)
+                subst |= {"port": port_now, "example": example, "board": board.key, "chip": d.chip}
                 if d.mac is not None:
                     subst["mac"] = d.mac
-                say, lacked = render_prompt(step.say, subst)
+                shown = subst
+                if (
+                    "port" in placeholders((step.say, step.confirm or ""))
+                    and self._resolver is not None
+                    and self._resolver.ident.location is not None
+                ):
+                    # a prompt names the tty at the board's location, or nothing at all
+                    tty = self._resolver.current_tty(wait=False)
+                    shown = {k: v for k, v in subst.items() if k != "port"}
+                    if tty is not None:
+                        shown["port"] = tty
+                say, lacked = render_prompt(step.say, shown)
                 confirm = None
                 if step.confirm is not None:
-                    confirm, more = render_prompt(step.confirm, subst)
+                    confirm, more = render_prompt(step.confirm, shown)
                     lacked += tuple(name for name in more if name not in lacked)
                 unset = placeholders((*step.probe, *step.run)) - set(subst)
                 missing = [
@@ -514,7 +671,8 @@ class Session:
                     res = replace(res, lacked=lacked)
                     ui.verdict(res.ok, res.detail, res.optional, res.unverified)
                     # `-y` must not retry: answering its default (yes) would loop forever.
-                    if not res.failed or self.opts.assume_yes:
+                    # nor retry a bench fault: the same hub error would come back
+                    if not res.failed or self.opts.assume_yes or res.error:
                         break
                     if not self._ask_muted(lines, "Retry this step?"):
                         break
@@ -529,7 +687,10 @@ class Session:
         failed = [s for s in r.steps if s.failed]
         unverified = [s for s in r.steps if s.unverified]
         complete = len(r.steps) == len(selected)
-        if failed or not complete:
+        errors = [s for s in r.steps if s.error and not s.optional]
+        if errors:
+            r.verdict = "error"
+        elif failed or not complete:
             r.verdict = "fail"
         else:
             # An optional step nobody looked at is reported, but holds nothing back.
@@ -539,6 +700,41 @@ class Session:
         r.detail = f"{passed}/{len(selected)} steps passed"
         if unverified:
             r.detail += f", {len(unverified)} unverified"
+        if errors:
+            r.detail += f"; {errors[0].detail}"
+
+    def _launch_subst(
+        self,
+        argv: tuple[str, ...] | list[str],
+        subst: dict[str, str],
+        serial: SerialLines,
+        hubsteps: HubSteps | None,
+    ) -> dict[str, str] | None:
+        """`subst` with `{port}` resolved right now, for a hook about to launch.
+
+        With a known USB location (a hub example, or any later one) the board's tty there,
+        never the reader's port: waiting up to `RESET_GRACE` for a board still re-enumerating,
+        at once while a hub cut is active; None if nothing is there. Without a location the
+        reader's current port.
+        """
+        if "port" not in placeholders(tuple(argv)):
+            return subst
+        resolver = self._resolver
+        if resolver is not None and resolver.ident.location is not None:
+            # a native-USB board may come back under another tty name
+            found = resolver.current_tty(wait=not (hubsteps is not None and bool(hubsteps.cuts)))
+            return None if found is None else {**subst, "port": found}
+        return {**subst, "port": getattr(serial, "current_port", subst["port"])}
+
+    def _port_missing(self, step: Step, hook: str, hub: dict[str, Any] | None) -> StepResult:
+        return StepResult(
+            step.say,
+            False,
+            f"the board's port did not return within {serial_lines.RESET_GRACE:g} s; "
+            f"{hook} not started",
+            optional=step.optional,
+            hub=hub,
+        )
 
     def _attempt(
         self,
@@ -555,8 +751,32 @@ class Session:
         A probe step judges its command's stdout; its serial lines are judged only against
         `serial_reject`. A failing `run` command fails the step before any judging.
         """
+        hub_record: dict[str, Any] | None = None
+        hubsteps = self._hubsteps
+        switched_on = False
+        if step.hub_action:
+            assert hubsteps is not None  # built whenever a selected step has a hub modifier
+            try:
+                hub_record = (
+                    hubsteps.apply(step, serial) if step.hub_switch else hubsteps.open_channel(step)
+                )
+                # `apply` drained right before the switch: a second drain would hide a panic
+                switched_on = step.hub_switch and (
+                    step.power in ("on", "cycle") or step.data == "on"
+                )
+            except HubError as e:
+                return StepResult(
+                    step.say,
+                    False,
+                    f"hub: {e}",
+                    optional=step.optional,
+                    error=True,
+                    hub=hubsteps.last_record,
+                )
         if step.reset and not step.probe and not serial.reset():
-            return StepResult(step.say, False, "the board did not reset", optional=step.optional)
+            return StepResult(
+                step.say, False, "the board did not reset", optional=step.optional, hub=hub_record
+            )
         started = time.monotonic()
         record: CommandRecord | None = None
         with ExitStack() as stack:
@@ -564,10 +784,13 @@ class Session:
             guard: GuardedLines | None = None
             source: LineSource = serial
             if step.probe:
-                if step.serial_reject:
+                if step.serial_reject and not switched_on:
                     # a panic the probe triggers must be judged, so clear the backlog first
                     serial.drain()
-                argv = [part.format(**subst) for part in step.probe]
+                probe_subst = self._launch_subst(step.probe, subst, serial, hubsteps)
+                if probe_subst is None:
+                    return self._port_missing(step, "probe", hub_record)
+                argv = [part.format(**probe_subst) for part in step.probe]
                 ui.info("$ " + " ".join(argv))
                 probe_log = log.with_name(f"{log.stem}.probe{n}{log.suffix}")
                 try:
@@ -579,12 +802,20 @@ class Session:
                     guard = GuardedLines(probe, serial, re.compile(step.serial_reject))
                     source = guard
             if step.run:
-                if step.duration is not None and not step.reset and not step.probe:
+                if (
+                    step.duration is not None
+                    and not step.reset
+                    and not step.probe
+                    and not switched_on
+                ):
                     # judge the board's reaction to the action, not what earlier steps left behind
                     serial.drain()
                 run_log = log.with_name(f"{log.stem}.run{n}{log.suffix}")
+                run_subst = self._launch_subst(step.run, subst, serial, hubsteps)
+                if run_subst is None:
+                    return self._port_missing(step, "run", hub_record)
                 record = self._host(
-                    [part.format(**subst) for part in step.run], run_log, step.run_timeout
+                    [part.format(**run_subst) for part in step.run], run_log, step.run_timeout
                 )
                 if not record.ok:
                     return StepResult(
@@ -593,32 +824,119 @@ class Session:
                         f"run failed: {record.summary()}",
                         optional=step.optional,
                         run=record,
+                        hub=hub_record,
                     )
+            sampler = None
+            csv_warning: str | None = None
             try:
-                res = run_step(
-                    step,
-                    source,
-                    lambda q: self._ask_quietly(serial, q),
-                    duration=seconds,
-                    stop=stop,
+                if step.current is not None:
+                    assert hubsteps is not None
+                    sampler = hubsteps.new_sampler()
+            except HubError as e:
+                return StepResult(
+                    step.say,
+                    False,
+                    f"hub: {e}",
+                    optional=step.optional,
+                    error=True,
+                    hub=hub_record,
                 )
+            ended_by_operator = False
+
+            def watch_stop() -> bool:
+                nonlocal ended_by_operator
+                assert stop is not None
+                ended_by_operator = stop()
+                return ended_by_operator
+
+            try:
+                # The sampler runs for the watch only and is stopped before anything is judged.
+                with sampler if sampler is not None else nullcontext():
+                    res = run_step(
+                        step,
+                        source,
+                        lambda q: self._ask_quietly(serial, q),
+                        duration=seconds,
+                        stop=watch_stop if stop is not None else None,
+                    )
+                if (
+                    res.ok
+                    and switched_on
+                    and step.duration is not None
+                    and not step.probe
+                    and not ended_by_operator
+                    and not (hubsteps is not None and hubsteps.cuts)
+                    # A window shorter than the reset grace cannot report a board that never
+                    # came back: ask the reader once the switch-on's grace is over.
+                    and not serial.wait_connected()
+                ):
+                    res = StepResult(
+                        step.say,
+                        False,
+                        "the board did not reconnect within "
+                        f"{serial_lines.RESET_GRACE:g} s of the switch-on",
+                        optional=step.optional,
+                    )
                 if guard is not None and res.ok:
                     guard.check()  # a line that came in after the last poll still counts
             except SerialRejected as e:
                 res = StepResult(
                     step.say, False, f"rejected serial line: {e.line!r}", optional=step.optional
                 )
+            finally:
+                # also on Ctrl-C or an unexpected error: the samples are the evidence
+                if sampler is not None:
+                    csv_warning = self._save_current(sampler, log, n)
+            res = replace(res, hub=hub_record)
+            if sampler is not None:
+                res = self._judge_current(res, step, sampler)
+                if csv_warning is not None:
+                    res = replace(res, detail=f"{res.detail}; {csv_warning}")
             if res.failed and probe is not None:
                 res = replace(res, detail=f"{res.detail}; {probe.exit_note()}")
         if step.probe and serial.link_lost_since(started):
             ui.warn("serial connection lost during this step; the board was not judged")
         return replace(res, run=record) if record is not None else res
 
+    def _save_current(self, sampler: CurrentSampler, log: Path, n: int) -> str | None:
+        """Save the samples beside the log; a failure is a warning, never an exception."""
+        path = log.with_name(f"{log.stem}.current{n}.csv")
+        try:
+            warning = write_current_csv(path, list(sampler.samples), sampler.started)
+        except Exception as e:  # must not mask the exception the step is leaving with
+            warning = f"current csv not written: {e}"
+        if warning is not None:
+            ui.warn(warning)
+        return warning
+
+    def _judge_current(self, res: StepResult, step: Step, sampler: CurrentSampler) -> StepResult:
+        """Judge the sampled current and print its line."""
+        res = judge_current(res, step, sampler)
+        summary = (res.hub or {}).get("current", {})
+        if sampler.warning:
+            ui.warn(sampler.warning)
+        if sampler.error is not None:
+            ui.info(f"current: {sampler.error}")
+        elif summary.get("samples"):
+            ui.info(
+                f"current mean {summary['mean_ma']} mA, "
+                f"{summary['min_ma']}\u2013{summary['max_ma']} mA, {summary['samples']} samples"
+            )
+        else:
+            ui.info("current: no samples")
+        return res
+
     def _record(self, scenario: Scenario, r: ExampleResult) -> None:
         path = self.cfg.board_dir(scenario.board) / "results.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(asdict(r), ensure_ascii=False) + "\n")
+            row = asdict(r)
+            for step in row["steps"]:
+                if step["hub"] is None:  # only steps with a hub modifier carry the key
+                    del step["hub"]
+                if not step["error"]:  # likewise `error`, so old rows stay byte-identical
+                    del step["error"]
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
     def summary(self) -> None:
         ui.heading("Summary")

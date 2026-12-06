@@ -75,6 +75,42 @@ Fix: scan with `config._scan`, which tracks escapes, classes, comments and the v
 A leftover `rustyfarian_bench.server` attribute made the "extra is absent" test start a real `uvicorn.run` and hang the suite.
 Fix: delete both the `sys.modules` entry and the attribute, and patch `uvicorn.run` to raise, as `tests/test_cli.py::_no_server` does.
 
+**A test that fakes the seam it should verify passes while the fix never runs.**
+The re-detect tests patched `Session._still_fits` to always answer yes, so they passed although `_hub_guard` read `touched` before its `yield`, when it is always empty, and never dropped the cache.
+A test on the real `_device_for` path caught it.
+Fix: drive new tests through the real path, and mutation-check them (revert the fix for a moment, the test must fail).
+
+**Test data must reach every function it passes through, not only the first.**
+The `1-1.3:1.0` location was fed to `location_of` in tests but never to `port_at`, so a resolver that found no bridge board passed review and 2,300 tests.
+Fix: list the board with its real pyserial location in the fake lister of runner-level tests.
+
+**A default argument `lister=list_ports.comports` binds the original function at import, so `monkeypatch.setattr(list_ports, "comports", fake)` never reaches it.**
+Two agents hit this with `port_matches_usb` and `usb_identity_of` in review round 7: the fake listing reached `_is_hub_device` (which looked `comports` up per call) but not the USB identity check.
+Fix: default listers to `None` and read `list_ports.comports` at call time, as `device._listing` does.
+
+**A test that fakes `device.wait_for` can still run the real espflash through the probe at a learned USB location.**
+On a Mac with espflash installed it answered "no device found", so 12 hub tests passed; on CI, which has no espflash, `probe` raised `MissingTool` and 9 of them failed.
+Fix: fake espflash at `subprocess.run`; the autouse `no_real_espflash` guard in `tests/conftest.py` now fails any test that reaches the real one.
+
+---
+
+## SmartUSBHub
+
+**pyserial reports a usb-serial bridge's location with the interface suffix (`1-1.3:1.0`), a CDC ACM board's without (`1-1.3`).**
+On the Pi, CH340/CP2102 boards on `ttyUSB*` and native-USB boards on `ttyACM*` behind the same hub channel give different strings, so an exact comparison misses one kind.
+Fix: compare only the port part, `device.port_path(location)`, on both sides; it bit `hub_map` and later `port_at`.
+
+**The hub's control port (`1a86:fe0c`, labelled COM on the unit) shares its VID with the CH340 and shows up as `/dev/ttyACM*`.**
+`device.KNOWN_VIDS` and `PORT_PREFIXES` matched it, so `detect`, `boards --probe` and every remote job ran espflash against the hub.
+Fix: `device.is_hub_port` excludes it before any probe.
+
+**The hub reads 0 mA below about 30 mA, an idle ESP32-C3 included, and its reading trails a switch by about 40 ms.**
+`max_ma = 30` therefore proves "radio off", not sleep, and the first samples after `power = "off"` still show the old current.
+Fix: judge the mean (it absorbs the lag), and keep `peak_ma` off "off" steps.
+
+**A board on a powered hub channel whose `/sys/bus/usb/devices/1-1:1.0/1-1-portN/state` reads `not attached` has a charge-only cable.**
+The channel showed 4.8 V and the board's LEDs lit, yet nothing enumerated until the cable was swapped.
+
 ---
 
 ## Remote Bench Server

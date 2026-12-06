@@ -98,6 +98,7 @@ flowchart TD
 - No `board-info` starts after the limit, though a running one may overrun it.
 - `run --unique-board` refuses to guess: two boards of the chip, with no pinned `mac` or `--port`, end the run with an `error` naming both ports.
 - Under `--unique-board`, a busy or silent port blocks the decision until it resolves or `--detect-timeout` ends it.
+- A SmartUSBHub's control port (`1a86:fe0c`) is never a candidate, and `--port` pointing at it ends with an error; see [SmartUSBHub](#smartusbhub).
 
 A board with `detect = false` (e.g. an AVR, which espflash cannot identify) never runs espflash.
 It is found by `usb_id = "vid:pid"`, plus `usb_serial` to tell two identical bridges apart.
@@ -243,8 +244,12 @@ Each step has `say` and exactly one of:
 | `attended` | needs a person although there is no `confirm`, e.g. a PIR or a button press    |
 | `reset`    | resets the board as the step starts, e.g. for a calibration window at boot     |
 | `probe`    | reads a host command instead of serial, see [Host probes](#host-probes)        |
+| `power`    | `"cycle"`, `"off"` or `"on"`: switches the board's hub channel as the step starts |
+| `data`     | `"off"` or `"on"`: cuts or reconnects D+/D- on the board's hub channel, power stays |
+| `current`  | `{ min_ma, max_ma, peak_ma }` on a `duration` step: judges the hub channel's current over the window |
 
 - `reset` is not allowed on a `reset = "none"` board.
+- `power` and `data` need the board on a mapped [SmartUSBHub](#smartusbhub) channel; without one the step ends with an `error` verdict (a warning if `optional`).
 - `expect` also sees lines printed before the step started (e.g. the boot banner); `duration` judges only new lines.
 - A lost serial link fails a `duration` or `settle` window.
 - The re-enumeration after a reset is ignored for `RESET_GRACE` (5 s; none with `reset = "none"`), so an unplug in that time goes unnoticed.
@@ -254,6 +259,63 @@ The definition is checked when it loads, before anything is built:
 - Booleans and numbers must be real TOML values: `optional = "false"` is an error, not true.
 - `timeout` and `duration` must be greater than 0, and `settle` 0 or more.
 - Regexes must compile.
+- `power` and `reset`, or `power` and `data`, never share a step; `power_off_s` (default 2) only goes with `power = "cycle"`.
+- A `power = "off"` or `data = "off"` step has only `duration`: the board has no serial then.
+- No `expect` step may follow an "off" step before its matching "on" (`power = "on"`/`"cycle"`, `data = "on"`), checked for every run mode.
+
+```toml
+[[examples.steps]]
+say = "Cold boot: power off 2 s, then on"
+power = "cycle"
+expect = ['boot:']
+
+[[examples.steps]]
+say = "The firmware keeps running without a USB host"
+data = "off"
+duration = 15
+
+[[examples.steps]]
+say = "USB is back and the board never rebooted"
+data = "on"
+duration = 5
+reject = 'rst:0x'
+```
+
+- After an "on" or "cycle", `timeout` starts when the power is back; the board's port must return within `RESET_GRACE` (5 s), or the step sees a lost link.
+- After a hub step the bench knows the board by its USB location and, for a detected board, its MAC ([ADR-005](docs/adr/005-one-identity-per-board.md)); every flash, hook, prompt, teardown command and the serial reader use only a port confirmed that way.
+- A board that returns under another tty name is followed by its location, even when another board took the old name; a detected board is looked for by its MAC if it is no longer at its location.
+- Once a location is known, `--port` is a starting hint: it is used while it sits at the board's location, else the tty there (`port moved: X → Y`).
+- This knowledge lasts for one run; a `serve` job starts without it.
+- Known limits: a person who swaps a same-chip board onto the same port between two examples, with no hub step, is not noticed for a `detect = false` board; and two same-chip boards without a `mac` stay interchangeable, as before, so pin `mac` in `bench.local.toml` when both sit on the hub.
+- Within an example the hub channel is the board's identity for hooks and teardown: another same-chip board plugged into that channel mid-example is caught only when the bench next re-probes the MAC; and a two-port USB bridge's two ttys share one location.
+- A `run` or `probe` hook gets `{port}` right before it starts; if the board's tty has not returned within `RESET_GRACE` after an "on" or "cycle", the step fails without starting the hook, and a teardown command with `{port}` is skipped with a warning.
+- Every channel a run touched gets power and data back on at its end, before the serial port closes and before `teardown`, whatever the verdict.
+- A run with hub steps treats SIGTERM and SIGHUP (an SSH drop, a remote job timeout) like Ctrl-C, so the power comes back; `serve` allows 2 s before SIGKILL; other runs keep the default signal handling.
+- An `optional` hub step that cannot reach the hub is a warning: the example can still pass, with `error: true` on that step's row.
+- Results carry `hub = { channel, power, data }` on such steps.
+
+`current` samples the board's supply current through the hub for the whole `duration`, beside the serial judging:
+
+```toml
+[[examples.steps]]
+say = "Wait for the DHCP lease"
+expect = '[Cc]onnected \W+ IP: '
+
+[[examples.steps]]
+say = "Connected, the radio draws power"
+duration = 10
+current = { min_ma = 60, peak_ma = 400 }
+```
+
+- `min_ma` and `max_ma` judge the mean as printed, rounded to 0.1 mA, and `peak_ma` the highest sample; at least one is given, each greater than 0.
+- The hub reads 0 below 30 mA (an idle ESP32-C3 included), so `min_ma` below 30 is refused; `max_ma = 30` proves "radio off", not sleep.
+- Only on `duration` steps, including an "off" step; sampling starts after the step's `power`, `data` or `reset` action.
+- The hub's reading trails a switch by about 40 ms: right after `power = "off"` the first samples still show the old current, which the mean absorbs but `peak_ma` would not.
+- A bound missed is a `fail`; `max_ma` above `peak_ma` is refused, since the mean never exceeds the peak.
+- Fewer than 5 samples, or the hub failing mid-window, is an `error` when the serial judging passed; after a serial `fail` the step stays a `fail` (retryable) and the hub note is appended.
+- The samples are written even when the step is interrupted.
+- The run prints `current mean 87.4 mA, 31–142 mA, 1360 samples`; the result's `hub.current` holds mean, min, max and the sample count.
+- The samples go to `<example>-<stamp>.current<N>.csv` (`t_s,current_ma,voltage_mv`) beside the serial log; on the bench host it stays in the job's outbox.
 
 ### Captures
 
@@ -653,6 +715,34 @@ The agent-sandbox devcontainer forwards secrets from the host shell through `rem
 - It pins the IP resolved at container start, so the bench also needs a static address.
 - Until then, `ssh -N -L 8000:127.0.0.1:8000 pi@<lan-ip>` from inside the container reaches a loopback `serve` with no allowlist change.
 - Use it with `--bench http://127.0.0.1:8000`, since `RUSTYFARIAN_BENCH_URL` names the https host.
+
+## SmartUSBHub
+
+A Mixed Signal Lab SmartUSBHub switches each channel's power (VBUS) and data lines (D+/D-) and reads its voltage and current.
+Connect both of its USB-C ports to the host: DATA carries the boards, COM (CMD in the vendor docs) is the control port, `1a86:fe0c`.
+See [ADR-004](docs/adr/004-smart-usb-hub.md) and the [feature doc](docs/features/smart-usb-hub-v1.md).
+
+```bash
+just hub-status                 # firmware, then per channel: power, data, mV, mA, mapped USB location
+just hub-map                    # learn which USB location sits behind each channel
+just hub-power 1 cycle          # off 2 s, then on; also `on` and `off`
+just hub-data 1 off             # cut D+/D-, VBUS stays on
+just hub-measure 1 --seconds 10 # poll channel 1's current for 10 s (default 5)
+```
+
+Every recipe passes `--port`, `--serial` (several hubs) and `--map PATH` through.
+
+- `hub map` switches every powered channel off for a few seconds: the boards on the hub restart, and `serve` forgets their verification, so they need `--probe` again.
+- It refuses while `serve` runs a job, which it reads from the status file of `serve --status-file` (the Pi's unit sets it); `--force` overrides, also for a stale record left by a crashed `serve`.
+- A channel that was off keeps its entry from the previous map; if no channel maps at all, nothing is saved.
+- Ctrl-C, SIGTERM and SIGHUP (an SSH drop) during `hub map` or a `cycle` switch the power back on before exiting.
+- The map lives in `/etc/rustyfarian-bench/hub-map.toml` on Linux and `~/.config/rustyfarian-bench/hub-map.toml` elsewhere; `--map PATH` overrides.
+- A replug into another channel needs no new map; a different hub (another USB serial) does.
+- Current readings are trend data: about 10 mA resolution, and anything below about 30 mA reads 0, an idle ESP32-C3 included.
+- A busy control port, a missing hub or an unanswered query exits 1 with one line.
+- `hub status` still shows the hub when the map is unreadable or broken, with a warning; on the Pi, `/etc/rustyfarian-bench/` is closed to users outside the `bench` group, so run the `hub` commands there with `sudo`.
+- A channel is matched by its USB port: pyserial reports `1-1.3:1.0` for a `ttyUSB*` bridge and `1-1.3` for a `ttyACM*` board, and both are channel 3.
+- A run holds the hub's control port while an example with `power` or `data` steps runs, so `hub` commands answer busy meanwhile; see [Step kinds](#step-kinds).
 
 ## Development
 

@@ -14,9 +14,13 @@ from rustyfarian_bench.device import (
     matches,
     normalize_chip,
     parse_board_info,
+    port_at,
+    port_matches_usb,
     probe_error,
     wait_for,
 )
+
+from .fakes import ListedPort
 
 BOARD_INFO = """
 [2026-11-05T10:00:00Z INFO ] Serial port: '/dev/cu.usbmodem2101'
@@ -858,3 +862,200 @@ def test_the_ambiguous_board_hint_points_at_bench_local_toml(tmp_path: Path) -> 
             sleep_fn=lambda _: None,
             unique=True,
         )
+
+
+# -- the SmartUSBHub control port is not a board -------------------------------------------------
+
+_HUB_PORTS = [
+    _Port("/dev/cu.usbmodem-hub", 0x1A86, 0xFE0C, "2B98BDDFC1ECABCD"),
+    _Port("/dev/tty.usbmodem-hub", 0x1A86, 0xFE0C, "2B98BDDFC1ECABCD"),
+    _Port("/dev/cu.usbserial-ch340", 0x1A86, 0x7523, None),
+    _Port("/dev/cu.usbmodem-s3", 0x303A, 0x1001, "AA:BB:CC:DD:EE:01"),
+]
+
+
+def test_candidate_ports_skip_the_hub_but_keep_a_ch340_and_a_native_usb_board(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("serial.tools.list_ports.comports", lambda: _HUB_PORTS)
+    monkeypatch.setattr("os.path.exists", lambda p: True)
+
+    assert device_mod.candidate_ports() == [
+        "/dev/cu.usbmodem-s3",
+        "/dev/cu.usbserial-ch340",
+    ]
+
+
+@pytest.mark.parametrize("port", ["/dev/cu.usbmodem-hub", "/dev/tty.usbmodem-hub"])
+def test_probing_the_hub_port_says_so_and_never_runs_espflash(
+    monkeypatch: pytest.MonkeyPatch, port: str
+) -> None:
+    def no_subprocess(*args: object, **kwargs: object) -> object:
+        raise AssertionError("espflash was started for the hub")
+
+    monkeypatch.setattr("serial.tools.list_ports.comports", lambda: _HUB_PORTS)
+    monkeypatch.setattr("rustyfarian_bench.device.subprocess.run", no_subprocess)
+
+    assert device_mod.probe(port) == (None, device_mod.HUB_NOT_A_BOARD)
+
+
+def test_probing_a_board_port_still_runs_espflash(monkeypatch: pytest.MonkeyPatch) -> None:
+    ran: list[list[str]] = []
+
+    def fake_run(argv: list[str], **kwargs: object) -> object:
+        ran.append(argv)
+
+        class Out:
+            stdout = BOARD_INFO
+            stderr = ""
+
+        return Out()
+
+    monkeypatch.setattr("serial.tools.list_ports.comports", lambda: _HUB_PORTS)
+    monkeypatch.setattr("rustyfarian_bench.device.subprocess.run", fake_run)
+
+    found, error = device_mod.probe("/dev/cu.usbserial-ch340")
+
+    assert found is not None and error == ""
+    assert ran and ran[0][:2] == ["espflash", "board-info"]
+
+
+def test_wait_for_with_the_hubs_port_ends_at_once_and_names_the_hub(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def no_subprocess(*args: object, **kwargs: object) -> object:
+        raise AssertionError("espflash was started for the hub")
+
+    def no_sleep(seconds: float) -> None:
+        raise AssertionError("wait_for looped on the hub port")
+
+    monkeypatch.setattr("serial.tools.list_ports.comports", lambda: _HUB_PORTS)
+    monkeypatch.setattr("rustyfarian_bench.device.subprocess.run", no_subprocess)
+    board = Board("esp32c3", "esp32c3", "Some Board")
+
+    with pytest.raises(Exception, match="SmartUSBHub") as caught:
+        device_mod.wait_for(board, port="/dev/cu.usbmodem-hub", sleep_fn=no_sleep)
+
+    assert device_mod.SLEEP_HINT not in str(caught.value)
+
+
+def test_usb_ports_never_offers_the_hub_control_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("serial.tools.list_ports.comports", lambda: _HUB_PORTS)
+    monkeypatch.setattr("os.path.exists", lambda p: True)
+
+    assert device_mod.usb_ports("1a86:fe0c") == []
+    assert device_mod.usb_ports("1a86:7523") == ["/dev/cu.usbserial-ch340"]
+
+
+def test_port_matches_usb_never_accepts_the_hub_control_port() -> None:
+    hub_tty = "/dev/cu.usbmodem-hub"
+    listed = lambda: _HUB_PORTS  # noqa: E731
+    assert not port_matches_usb(hub_tty, "1a86:fe0c", None, listed)
+    assert port_matches_usb("/dev/cu.usbserial-ch340", "1a86:7523", None, listed)
+
+
+@pytest.mark.parametrize("port", ["/dev/cu.usbmodem-hub", "/dev/tty.usbmodem-hub"])
+def test_refuse_hub_port_names_the_hub(port: str) -> None:
+    with pytest.raises(device_mod.PortRequired, match="SmartUSBHub control port, not a board"):
+        device_mod.refuse_hub_port(port, lambda: _HUB_PORTS)
+
+
+def test_refuse_hub_port_lets_a_board_and_an_unlisted_port_through() -> None:
+    device_mod.refuse_hub_port("/dev/cu.usbserial-ch340", lambda: _HUB_PORTS)
+    device_mod.refuse_hub_port("/dev/cu.not-listed", lambda: _HUB_PORTS)
+
+
+def test_refuse_hub_port_is_fail_open_when_the_listing_fails() -> None:
+    def broken() -> list[_Port]:
+        raise OSError("udev unavailable")
+
+    device_mod.refuse_hub_port("/dev/cu.usbmodem-hub", broken)
+
+
+def test_a_failing_port_listing_means_not_a_hub_and_espflash_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ran: list[list[str]] = []
+
+    def broken() -> list[_Port]:
+        raise OSError("udev unavailable")
+
+    def fake_run(argv: list[str], **kwargs: object) -> object:
+        ran.append(argv)
+
+        class Out:
+            stdout = BOARD_INFO
+            stderr = ""
+
+        return Out()
+
+    monkeypatch.setattr("serial.tools.list_ports.comports", broken)
+    monkeypatch.setattr("rustyfarian_bench.device.subprocess.run", fake_run)
+
+    found, error = device_mod.probe("/dev/cu.usbserial-ch340")
+
+    assert found is not None and error == ""
+    assert len(ran) == 1
+
+
+# -- port_matches_usb ----------------------------------------------------------------------------
+
+
+def _lister(*ports: ListedPort) -> Callable[[], list[ListedPort]]:
+    return lambda: list(ports)
+
+
+_S3 = ListedPort("/dev/cu.usbmodem1", 0x303A, 0x1001, "A", "1-1")
+
+
+def test_port_matches_usb_on_vid_pid_and_serial() -> None:
+    assert port_matches_usb("/dev/cu.usbmodem1", "303a:1001", "A", _lister(_S3))
+
+
+def test_port_matches_usb_rejects_another_serial() -> None:
+    assert not port_matches_usb("/dev/cu.usbmodem1", "303a:1001", "B", _lister(_S3))
+
+
+def test_port_matches_usb_ignores_the_serial_when_none_is_configured() -> None:
+    assert port_matches_usb("/dev/cu.usbmodem1", "303a:1001", None, _lister(_S3))
+
+
+def test_port_matches_usb_rejects_another_vid_pid() -> None:
+    assert not port_matches_usb("/dev/cu.usbmodem1", "10c4:ea60", None, _lister(_S3))
+
+
+def test_port_matches_usb_rejects_a_port_without_vid_pid() -> None:
+    bare = ListedPort("/dev/cu.Bluetooth", None, None, None, None)
+    assert not port_matches_usb("/dev/cu.Bluetooth", "303a:1001", None, _lister(bare))
+
+
+def test_port_matches_usb_rejects_an_unlisted_port() -> None:
+    assert not port_matches_usb("/dev/cu.gone", "303a:1001", None, _lister(_S3))
+
+
+def test_port_matches_usb_sees_the_tty_cu_twin() -> None:
+    assert port_matches_usb("/dev/tty.usbmodem1", "303a:1001", "A", _lister(_S3))
+
+
+# -- port_at: accept ------------------------------------------------------------------------------
+
+
+def _two_at_one_location() -> Callable[[], list[ListedPort]]:
+    return _lister(
+        ListedPort("/dev/cu.aaa", 0x10C4, 0xEA60, "B", "1-1.1"),
+        ListedPort("/dev/cu.bbb", 0x10C4, 0xEA60, "A", "1-1.1"),
+    )
+
+
+def test_port_at_without_accept_takes_the_first_tty_at_the_location() -> None:
+    assert port_at("1-1.1", _two_at_one_location()) == "/dev/cu.aaa"
+
+
+def test_port_at_with_accept_takes_the_first_tty_that_passes() -> None:
+    got = port_at("1-1.1", _two_at_one_location(), accept=lambda tty: tty == "/dev/cu.bbb")
+
+    assert got == "/dev/cu.bbb"
+
+
+def test_port_at_with_accept_rejecting_every_tty_is_none() -> None:
+    assert port_at("1-1.1", _two_at_one_location(), accept=lambda tty: False) is None

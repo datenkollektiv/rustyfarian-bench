@@ -3,14 +3,17 @@ from __future__ import annotations
 import argparse
 import sys
 import types
+from collections.abc import Callable
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import pytest
 
 import rustyfarian_bench
 from rustyfarian_bench import cli, client, config, device, runner
-from rustyfarian_bench.config import BenchConfig
+from rustyfarian_bench.config import BenchConfig, Board, Scenario, Step
+
+from .fakes import FakeHub, forbid_real_serial
 
 
 @pytest.fixture(autouse=True)
@@ -32,6 +35,75 @@ def test_run_exit_code_follows_the_session_outcome(
     monkeypatch.setattr(runner.Session, "run", lambda self, scenarios, first_example: outcome)
 
     assert cli.main(["--repo", str(tmp_path), "run", "s3", "-y"]) == code
+
+
+def _run_with_sigterm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, steps: tuple[Step, ...], *flags: str
+) -> tuple[int, list[int]]:
+    """`run` over a scenario with `steps`, the run itself being SIGTERMed.
+
+    Returns the exit code and what a stand-in SIGTERM handler (installed first, so a missing
+    wrapper cannot kill the test run) was called with; the stand-in must be back afterwards.
+    """
+    import signal
+
+    board = Board("s3", "esp32s3", "S3")
+    scenario = Scenario("chk", board, ("ex",), steps, tmp_path / "chk.toml")
+    cfg = BenchConfig(tmp_path / "bench", ("true",), ("true",), {"s3": board}, (scenario,))
+    monkeypatch.setattr(config, "load", lambda repo: cfg)
+    monkeypatch.setattr(BenchConfig, "find", lambda self, target: (scenario,))
+
+    def terminated(self: runner.Session, scenarios: object, first_example: object) -> str:
+        signal.raise_signal(signal.SIGTERM)  # what `serve` or a dropped SSH session sends
+        return "pass"
+
+    monkeypatch.setattr(runner.Session, "run", terminated)
+    seen: list[int] = []
+
+    def stand_in(signum: int, frame: object) -> None:
+        seen.append(signum)
+
+    before = signal.signal(signal.SIGTERM, stand_in)
+    try:
+        code = cli.main(["--repo", str(tmp_path), "run", "s3", "-y", *flags])
+        assert signal.getsignal(signal.SIGTERM) is stand_in  # the run put it back
+    finally:
+        signal.signal(signal.SIGTERM, before)
+    return code, seen
+
+
+def test_a_sigterm_during_a_hub_run_is_the_ctrl_c_path_and_the_handler_comes_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps = (Step(say="cold", power="cycle", expect=("boot",)),)
+
+    code, seen = _run_with_sigterm(tmp_path, monkeypatch, steps)
+
+    assert code == 130
+    assert seen == []  # the run's own handler took it, not the previous one
+
+
+def test_a_run_without_hub_steps_leaves_the_signal_handlers_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, seen = _run_with_sigterm(tmp_path, monkeypatch, (Step(say="s", expect=("a",)),))
+
+    assert code == 0
+    assert len(seen) == 1  # the previous handler still decides what SIGTERM does
+
+
+def test_hub_steps_the_mode_skips_do_not_wrap_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps = (
+        Step(say="plain", expect=("a",)),
+        Step(say="cold", power="cycle", expect=("boot",), attended=True),
+    )
+
+    code, seen = _run_with_sigterm(tmp_path, monkeypatch, steps, "--unattended")
+
+    assert code == 0
+    assert len(seen) == 1
 
 
 def test_run_exit_code_is_2_for_a_config_error(
@@ -602,3 +674,443 @@ def test_boards_takes_the_bench_url_from_the_environment(
     assert seen[0].bench == "http://env.test"
     assert seen[0].port == ["a", "b"]
     assert seen[0].probe is True
+
+
+# -- hub ------------------------------------------------------------------------------------------
+
+HUB_DEVICE = "/dev/cu.usbmodem-hub"
+HUB_SERIAL = "2B98BDDFC1ECABCD"
+
+
+@pytest.fixture
+def hub_cli(monkeypatch: pytest.MonkeyPatch) -> FakeHub:
+    """`rustyfarian-bench hub ...` against a FakeHub: no serial port, no real sleeping."""
+    from rustyfarian_bench import hub, hub_map
+
+    forbid_real_serial(monkeypatch)
+    fake = FakeHub()
+
+    class Wired(hub.SmartUSBHub):
+        def __init__(self, port: str, **kw: object) -> None:
+            super().__init__(port, opener=fake.opener)
+
+        def cycle(
+            self,
+            ch: int,
+            off_s: float = 2.0,
+            sleep: object = None,
+            before_on: Callable[[], None] | None = None,
+        ) -> None:
+            super().cycle(ch, off_s, fake.sleep, before_on)
+
+        def measure(self, ch: int, seconds: float, *, clock: object = None) -> list[hub.Sample]:
+            return super().measure(ch, seconds, clock=fake.clock)
+
+    real_learn = hub_map.learn
+
+    def quick_learn(h: object, serial: str, lister: object, **kw: object) -> hub_map.HubMap:
+        return real_learn(h, serial, lister, sleep=fake.sleep, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(hub, "SmartUSBHub", Wired)
+    monkeypatch.setattr(hub, "find_port", lambda serial=None: HUB_DEVICE)
+    monkeypatch.setattr(hub, "port_serial", lambda port, *a, **k: HUB_SERIAL)
+    monkeypatch.setattr(hub_map, "learn", quick_learn)
+    monkeypatch.setattr("serial.tools.list_ports.comports", fake.lister)
+    return fake
+
+
+def _out(capsys: pytest.CaptureFixture[str]) -> str:
+    seen = capsys.readouterr()
+    return seen.out + seen.err
+
+
+def test_hub_status_prints_firmware_and_every_channel(
+    hub_cli: FakeHub, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hub_cli.power[3] = False
+    hub_cli.ma[1] = 12
+
+    assert cli.main(["hub", "status", "--map", str(tmp_path / "none.toml")]) == 0
+
+    out = _out(capsys)
+    lines = out.splitlines()
+    assert "firmware 2.0" in lines and "hardware 3 (revision 0)" in lines
+    assert "ch1 power=on data=on 4818 mV 12 mA location=-" in out
+    assert "ch3 power=off" in out
+    assert out.count("\nch") + out.startswith("ch") == 4
+
+
+def test_hub_status_shows_the_mapped_location(
+    hub_cli: FakeHub, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from rustyfarian_bench import hub_map
+
+    path = tmp_path / "map.toml"
+    hub_map.save(path, hub_map.HubMap(HUB_SERIAL, {1: "1-1.1"}))
+
+    assert cli.main(["hub", "status", "--map", str(path)]) == 0
+
+    out = _out(capsys)
+    assert "location=1-1.1" in out
+    assert "ch2 power=on data=on 4829 mV 0 mA location=-" in out
+
+
+def test_hub_status_with_a_map_of_another_hub_warns_and_shows_no_locations(
+    hub_cli: FakeHub, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from rustyfarian_bench import hub_map
+
+    path = tmp_path / "map.toml"
+    hub_map.save(path, hub_map.HubMap("OTHERHUB", {1: "1-1.1"}))
+
+    assert cli.main(["hub", "status", "--map", str(path)]) == 0
+
+    out = _out(capsys)
+    warnings = [ln for ln in out.splitlines() if ln.startswith("!")]
+    assert len(warnings) == 1 and "hub map" in warnings[0]
+    assert "location=1-1.1" not in out
+    assert out.count("location=-") == 4
+    assert "Traceback" not in out
+
+
+def test_hub_status_with_an_unreadable_map_still_shows_the_hub(
+    hub_cli: FakeHub, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from rustyfarian_bench import hub_map
+    from rustyfarian_bench.config import ConfigError
+
+    def denied(path: Path) -> hub_map.HubMap | None:
+        raise ConfigError(f"{path}: cannot read the hub map (Permission denied)")
+
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(hub_map, "load", denied)
+    try:
+        assert cli.main(["hub", "status", "--map", str(tmp_path / "map.toml")]) == 0
+    finally:
+        monkeypatch.undo()
+
+    out = _out(capsys)
+    warnings = [ln for ln in out.splitlines() if ln.startswith("!")]
+    assert len(warnings) == 1 and "Permission denied" in warnings[0]
+    assert "firmware 2.0" in out.splitlines()
+    assert out.count("location=-") == 4
+
+
+def test_hub_power_off_on_and_cycle(hub_cli: FakeHub, capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["hub", "power", "2", "off"]) == 0
+    assert hub_cli.power[2] is False
+    assert cli.main(["hub", "power", "2", "on"]) == 0
+    assert hub_cli.power[2] is True
+    hub_cli.events.clear()
+    assert cli.main(["hub", "power", "4", "cycle"]) == 0
+    assert hub_cli.events == ["power 4 off", "sleep 2", "power 4 on"]
+    assert hub_cli.power[4] is True
+
+
+def test_hub_data_off_and_on(hub_cli: FakeHub) -> None:
+    assert cli.main(["hub", "data", "1", "off"]) == 0
+    assert hub_cli.data[1] is False
+    assert cli.main(["hub", "data", "1", "on"]) == 0
+    assert hub_cli.data[1] is True
+
+
+def test_hub_measure_prints_the_summary(
+    hub_cli: FakeHub, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hub_cli.ma[1] = 80
+
+    assert cli.main(["hub", "measure", "1", "--seconds", "1"]) == 0
+
+    out = _out(capsys)
+    assert "80" in out and "mV" in out
+
+
+def test_hub_map_learns_prints_and_saves(
+    hub_cli: FakeHub, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from rustyfarian_bench import hub_map
+
+    path = tmp_path / "out" / "map.toml"
+    argv = ["hub", "map", "--map", str(path), "--status-file", str(tmp_path / "none.json")]
+
+    assert cli.main(argv) == 0
+
+    out = _out(capsys)
+    assert "1-1.1" in out and "restart" in out
+    loaded = hub_map.load(path)
+    assert loaded is not None and loaded.hub_serial == HUB_SERIAL
+    assert loaded.channels == {1: "1-1.1", 2: "1-1.2", 3: "1-1.3", 4: "1-1.4"}
+
+
+def test_hub_map_keeps_the_old_file_when_learning_fails(
+    hub_cli: FakeHub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rustyfarian_bench import hub_map
+
+    path = tmp_path / "map.toml"
+    hub_map.save(path, hub_map.HubMap(HUB_SERIAL, {1: "1-1.1", 2: "1-1.2"}))
+    before = path.read_text()
+    hub_cli.devices[1] = []
+    calls = 0
+
+    def flickering() -> list[Any]:
+        nonlocal calls
+        calls += 1
+        ports = hub_cli.lister()
+        if calls == 2:  # channel 1's off window: the board at 1-1.2 drops out
+            return [p for p in ports if p.location != "1-1.2"]
+        return ports
+
+    monkeypatch.setattr("serial.tools.list_ports.comports", flickering)
+    argv = ["hub", "map", "--map", str(path), "--status-file", str(tmp_path / "none.json")]
+
+    assert cli.main(argv) != 0
+
+    assert path.read_text() == before
+
+
+def _running_status(path: Path) -> None:
+    from datetime import UTC, datetime
+
+    from rustyfarian_bench import status
+
+    now = datetime.now(UTC)
+    run = status.Running("bench-c3", "connect", now)
+    path.write_text(status.Status("running", now, "v0.9.0", running=run).to_json())
+
+
+def test_hub_map_refuses_while_a_job_runs_and_touches_nothing(
+    hub_cli: FakeHub, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    status_file = tmp_path / "status.json"
+    _running_status(status_file)
+    path = tmp_path / "map.toml"
+
+    code = cli.main(["hub", "map", "--map", str(path), "--status-file", str(status_file)])
+
+    assert code == 1
+    assert "--force" in _out(capsys)
+    assert hub_cli.events == [] and not path.exists()
+
+
+def test_hub_map_force_maps_despite_a_running_job(hub_cli: FakeHub, tmp_path: Path) -> None:
+    status_file = tmp_path / "status.json"
+    _running_status(status_file)
+    path = tmp_path / "map.toml"
+
+    argv = ["hub", "map", "--force", "--map", str(path), "--status-file", str(status_file)]
+    assert cli.main(argv) == 0
+    assert path.exists()
+
+
+def test_hub_map_with_an_ambiguous_vanish_saves_nothing(
+    hub_cli: FakeHub, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hub_cli.shared_location = True
+    path = tmp_path / "map.toml"
+
+    code = cli.main(
+        ["hub", "map", "--map", str(path), "--status-file", str(tmp_path / "none.json")]
+    )
+
+    assert code == 1
+    assert not path.exists()
+    assert hub_cli.power[1] is True
+    assert "Traceback" not in _out(capsys)
+
+
+def test_a_hub_error_is_one_line_exit_1_without_a_traceback(
+    hub_cli: FakeHub, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hub_cli.silent = True
+
+    assert cli.main(["hub", "power", "1", "on"]) == 1
+
+    out = _out(capsys).strip()
+    assert len(out.splitlines()) == 1
+    assert "Traceback" not in out
+
+
+def test_hub_busy_is_exit_1_with_a_hint(
+    hub_cli: FakeHub, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hub_cli.busy = True
+
+    assert cli.main(["hub", "status"]) == 1
+    assert "another process" in _out(capsys)
+
+
+def test_no_hub_attached_is_exit_1(
+    hub_cli: FakeHub, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from rustyfarian_bench import hub
+
+    def none(serial: str | None = None) -> str:
+        raise hub.HubNotFound("no SmartUSBHub attached")
+
+    monkeypatch.setattr(hub, "find_port", none)
+
+    assert cli.main(["hub", "status"]) == 1
+    assert "no SmartUSBHub" in _out(capsys)
+
+
+def test_hub_status_with_a_corrupt_map_warns_and_still_shows_the_hub(
+    hub_cli: FakeHub, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "map.toml"
+    path.write_text("hub_serial = [")
+
+    assert cli.main(["hub", "status", "--map", str(path)]) == 0
+
+    out = _out(capsys)
+    assert "not valid TOML" in out and out.count("location=-") == 4
+
+
+def test_ctrl_c_restores_power_and_exits_130(
+    hub_cli: FakeHub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def interrupted(seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(hub_cli, "sleep", interrupted)
+
+    assert cli.main(["hub", "power", "1", "cycle"]) == 130
+    assert hub_cli.power[1] is True
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["hub"],
+        ["hub", "power", "5", "on"],
+        ["hub", "power", "0", "on"],
+        ["hub", "power", "1", "toggle"],
+        ["hub", "data", "1", "cycle"],
+        ["hub", "measure", "1", "--seconds", "0"],
+        ["hub", "bogus"],
+    ],
+)
+def test_hub_usage_errors_are_exit_2(
+    hub_cli: FakeHub, argv: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as caught:
+        cli.main(argv)
+    assert caught.value.code == 2
+    assert hub_cli.requests == []
+
+
+def test_hub_help_lists_the_actions(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as caught:
+        cli.main(["hub", "--help"])
+    assert caught.value.code == 0
+    out = capsys.readouterr().out
+    for action in ("status", "map", "power", "data", "measure"):
+        assert action in out
+
+
+def test_hub_map_with_an_unwritable_path_fails_before_any_power_is_cut(
+    hub_cli: FakeHub, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    argv = [
+        "hub", "map", "--map", str(blocker / "map.toml"),
+        "--status-file", str(tmp_path / "none.json"),
+    ]  # fmt: skip
+
+    assert cli.main(argv) == 1
+
+    assert not any(r[2] == 0x01 for r in hub_cli.requests), "a power frame was sent"
+    out = _out(capsys).strip()
+    assert "cannot write" in out
+    assert sum(ln.startswith("!") for ln in out.splitlines()) == 1
+
+
+def test_hub_map_keeps_the_entry_of_an_off_channel_and_warns_about_the_unmapped(
+    hub_cli: FakeHub, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from rustyfarian_bench import hub_map
+
+    path = tmp_path / "map.toml"
+    hub_map.save(path, hub_map.HubMap(HUB_SERIAL, {2: "1-1.2"}))
+    hub_cli.power[2] = False
+    hub_cli.devices[3] = []
+    argv = ["hub", "map", "--map", str(path), "--status-file", str(tmp_path / "none.json")]
+
+    assert cli.main(argv) == 0
+
+    loaded = hub_map.load(path)
+    assert loaded is not None
+    assert loaded.channels == {1: "1-1.1", 2: "1-1.2", 3: None, 4: "1-1.4"}
+    assert "unmapped: ch3" in _out(capsys)
+
+
+def test_hub_map_that_maps_nothing_saves_nothing_and_exits_1(
+    hub_cli: FakeHub, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    hub_cli.devices = {n: [] for n in (1, 2, 3, 4)}
+    path = tmp_path / "map.toml"
+    argv = ["hub", "map", "--map", str(path), "--status-file", str(tmp_path / "none.json")]
+
+    assert cli.main(argv) == 1
+
+    assert not path.exists()
+    assert "nothing saved" in _out(capsys)
+
+
+def test_a_sigterm_during_hub_map_restores_the_power(
+    hub_cli: FakeHub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import signal
+
+    calls = 0
+    real = hub_cli.lister
+
+    def terminate_while_channel_1_is_off() -> list[object]:
+        nonlocal calls
+        calls += 1
+        if calls == 2:  # the listing taken while channel 1 is off
+            signal.raise_signal(signal.SIGTERM)
+        return list(real())
+
+    monkeypatch.setattr("serial.tools.list_ports.comports", terminate_while_channel_1_is_off)
+    # A harmless stand-in handler: if the command forgot to install its own, the test fails
+    # on the assertions below instead of the signal killing the test run.
+    stand_in = lambda *_: None  # noqa: E731
+    before = signal.signal(signal.SIGTERM, stand_in)
+    try:
+        argv = [
+            "hub",
+            "map",
+            "--map",
+            str(tmp_path / "m.toml"),
+            "--status-file",
+            str(tmp_path / "n"),
+        ]
+        code = cli.main(argv)
+        assert signal.getsignal(signal.SIGTERM) is stand_in  # the command put it back
+    finally:
+        signal.signal(signal.SIGTERM, before)
+
+    assert code == 130
+    assert hub_cli.power[1] is True
+    assert hub_cli.requests[-1] == bytes.fromhex("555a01010103")  # the last frame is ON, CH1
+
+
+def test_a_transport_error_mid_command_is_one_line_exit_1(
+    hub_cli: FakeHub, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def unplugged(request: bytes) -> bytes:
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(hub_cli, "react", unplugged)
+
+    assert cli.main(["hub", "status"]) == 1
+
+    out = _out(capsys).strip()
+    assert len(out.splitlines()) == 1 and "Traceback" not in out
+
+
+def test_port_and_serial_together_are_exit_2(hub_cli: FakeHub) -> None:
+    assert cli.main(["hub", "status", "--port", HUB_DEVICE, "--serial", HUB_SERIAL]) == 2
+    assert hub_cli.requests == []

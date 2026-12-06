@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from rustyfarian_bench.config import BenchConfig, ConfigError, Step, load
+from rustyfarian_bench.config import BenchConfig, ConfigError, CurrentBounds, Step, load
 
 BENCH = """
 [commands]
@@ -421,6 +421,19 @@ def test_board_usb_identity_is_parsed(tmp_path: Path) -> None:
 def test_board_usb_identity_is_checked(tmp_path: Path, extra: str) -> None:
     with pytest.raises(ConfigError, match="usb_"):
         load(write(tmp_path, {"bench.toml": BENCH + extra, "s3/b3f.toml": B3F}))
+
+
+def test_the_config_copy_of_the_hub_usb_id_matches_the_device_one() -> None:
+    from rustyfarian_bench import config, device
+
+    assert "{:04x}:{:04x}".format(*device.HUB_USB_ID) == config._HUB_USB_ID
+
+
+@pytest.mark.parametrize("usb_id", ["1a86:fe0c", "1A86:FE0C"])
+def test_a_board_cannot_claim_the_hub_control_port(tmp_path: Path, usb_id: str) -> None:
+    bench = BENCH + f'detect = false\nusb_id = "{usb_id}"\n'
+    with pytest.raises(ConfigError, match="SmartUSBHub"):
+        load(write(tmp_path, {"bench.toml": bench, "s3/b3f.toml": B3F}))
 
 
 POLES = """examples = ["x"]
@@ -1457,3 +1470,519 @@ def test_the_local_file_is_not_a_scenario(tmp_path: Path) -> None:
     cfg = load_local(tmp_path, "[boards.s3]\nbaud = 9600\n")
 
     assert [s.name for s in cfg.scenarios] == ["b3f"]
+
+
+# -- hub steps: `power`, `power_off_s`, `data` ---------------------------------------------------
+
+
+def hub_scenario(tmp_path: Path, *steps: str) -> BenchConfig:
+    """Load a scenario whose steps are the given TOML bodies (one `[[step]]` each)."""
+    text = 'examples = ["x"]\n' + "".join(f"\n[[step]]\n{body}\n" for body in steps)
+    return load(write(tmp_path, {"bench.toml": BENCH, "s3/hub.toml": text}))
+
+
+def hub_steps(tmp_path: Path, *steps: str) -> tuple[Step, ...]:
+    return hub_scenario(tmp_path, *steps).scenarios[0].steps
+
+
+def rejected(tmp_path: Path, *steps: str) -> str:
+    with pytest.raises(ConfigError) as exc:
+        hub_scenario(tmp_path, *steps)
+    return str(exc.value)
+
+
+BOOT = 'say = "boot"\nexpect = "boot:"\n'
+
+
+def test_power_and_data_default_to_nothing(tmp_path: Path) -> None:
+    (step,) = hub_steps(tmp_path, BOOT)
+
+    assert (step.power, step.data, step.power_off_s) == (None, None, 2.0)
+
+
+@pytest.mark.parametrize("power", ["cycle", "on"])
+def test_a_power_step_that_expects_loads(tmp_path: Path, power: str) -> None:
+    (step,) = hub_steps(tmp_path, f'say = "p"\npower = "{power}"\nexpect = "boot:"\n')
+
+    assert step.power == power
+    assert step.data is None
+
+
+def test_a_data_on_step_that_expects_loads(tmp_path: Path) -> None:
+    (step,) = hub_steps(tmp_path, 'say = "d"\ndata = "on"\nexpect = "boot:"\n')
+
+    assert step.data == "on"
+    assert step.power is None
+
+
+@pytest.mark.parametrize(
+    ("body", "power", "data"),
+    [
+        ('power = "off"\nduration = 5\n', "off", None),
+        ('data = "off"\nduration = 5\n', None, "off"),
+        ('power = "off"\nduration = 5\nattended = true\narm = false\n', "off", None),
+    ],
+)
+def test_an_off_step_with_a_duration_loads(
+    tmp_path: Path, body: str, power: str | None, data: str | None
+) -> None:
+    (step,) = hub_steps(tmp_path, 'say = "off"\n' + body)
+
+    assert (step.power, step.data, step.duration) == (power, data, 5.0)
+
+
+def test_power_off_s_is_read_and_may_be_an_integer(tmp_path: Path) -> None:
+    half, three = hub_steps(
+        tmp_path,
+        'say = "a"\npower = "cycle"\npower_off_s = 0.5\nexpect = "x"\n',
+        'say = "b"\npower = "cycle"\npower_off_s = 3\nexpect = "x"\n',
+    )
+
+    assert (half.power_off_s, three.power_off_s) == (0.5, 3.0)
+
+
+def test_a_cycle_may_watch_for_a_duration(tmp_path: Path) -> None:
+    (step,) = hub_steps(tmp_path, 'say = "c"\npower = "cycle"\nduration = 3\nreject = "PANIC"\n')
+
+    assert (step.power, step.duration) == ("cycle", 3.0)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("power", '"reboot"'),
+        ("power", '"CYCLE"'),
+        ("power", "1"),
+        ("power", "true"),
+        ("power", '["on"]'),
+        ("data", '"toggle"'),
+        ("data", '"cycle"'),
+        ("data", "true"),
+        ("data", "0"),
+    ],
+)
+def test_power_and_data_take_only_their_own_words(tmp_path: Path, key: str, value: str) -> None:
+    msg = rejected(tmp_path, f'say = "s"\nexpect = "x"\n{key} = {value}\n')
+
+    assert key in msg
+    assert "step 1" in msg
+
+
+@pytest.mark.parametrize("value", ["true", '"2"', "0", "0.0", "-1", "nan", "inf", "-inf"])
+def test_power_off_s_must_be_a_positive_real_number(tmp_path: Path, value: str) -> None:
+    msg = rejected(tmp_path, f'say = "c"\npower = "cycle"\npower_off_s = {value}\nexpect = "x"\n')
+
+    assert "power_off_s" in msg
+    assert "step 1" in msg
+
+
+@pytest.mark.parametrize(
+    "other",
+    ['power = "on"\n', 'data = "on"\n', ""],
+    ids=["power-on", "data-on", "no-power"],
+)
+def test_power_off_s_needs_power_cycle(tmp_path: Path, other: str) -> None:
+    msg = rejected(tmp_path, f'say = "s"\nexpect = "x"\n{other}power_off_s = 1\n')
+
+    assert "power_off_s" in msg
+
+
+def test_power_off_s_is_refused_on_an_off_step(tmp_path: Path) -> None:
+    msg = rejected(tmp_path, 'say = "s"\npower = "off"\nduration = 1\npower_off_s = 1\n')
+
+    assert "power_off_s" in msg
+
+
+def test_power_and_reset_cannot_be_combined(tmp_path: Path) -> None:
+    msg = rejected(tmp_path, 'say = "s"\npower = "cycle"\nexpect = "x"\nreset = true\n')
+
+    assert "power" in msg
+    assert "reset" in msg
+    assert "step 1" in msg
+
+
+def test_power_and_data_cannot_be_combined(tmp_path: Path) -> None:
+    msg = rejected(tmp_path, 'say = "s"\npower = "cycle"\ndata = "on"\nexpect = "x"\n')
+
+    assert "power" in msg
+    assert "data" in msg
+    assert "step 1" in msg
+
+
+@pytest.mark.parametrize("kind", ['power = "off"', 'data = "off"'])
+def test_an_off_step_needs_a_duration(tmp_path: Path, kind: str) -> None:
+    msg = rejected(tmp_path, f'say = "s"\n{kind}\nexpect = "x"\n')
+
+    assert "step 1" in msg
+
+
+@pytest.mark.parametrize("kind", ['power = "off"', 'data = "off"'])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        'expect = "x"',
+        'confirm = "ok?"',
+        "reset = true",
+        'probe = ["tail"]',
+        'run = ["echo"]',
+        'reject = "PANIC"',
+        "settle = 1",
+        'probe = ["tail"]\nserial_reject = "PANIC"',
+    ],
+    ids=["expect", "confirm", "reset", "probe", "run", "reject", "settle", "serial_reject"],
+)
+def test_an_off_step_takes_nothing_but_a_duration(tmp_path: Path, kind: str, extra: str) -> None:
+    msg = rejected(tmp_path, f'say = "s"\n{kind}\nduration = 1\n{extra}\n')
+
+    assert "step 1" in msg
+
+
+def test_a_scenario_may_end_with_power_off(tmp_path: Path) -> None:
+    steps = hub_steps(tmp_path, BOOT, 'say = "cut"\npower = "off"\nduration = 1\n')
+
+    assert steps[-1].power == "off"
+
+
+def test_a_scenario_may_end_with_data_off(tmp_path: Path) -> None:
+    steps = hub_steps(tmp_path, BOOT, 'say = "cut"\ndata = "off"\nduration = 1\n')
+
+    assert steps[-1].data == "off"
+
+
+OFF_POWER = 'say = "cut"\npower = "off"\nduration = 1\n'
+OFF_DATA = 'say = "cut"\ndata = "off"\nduration = 1\n'
+BACK_POWER = 'say = "back"\npower = "on"\nexpect = "boot:"\n'
+BACK_DATA = 'say = "back"\ndata = "on"\nexpect = "boot:"\n'
+BACK_POWER_QUIET = 'say = "back"\npower = "on"\nduration = 1\n'
+CYCLE = 'say = "cold"\npower = "cycle"\nexpect = "boot:"\n'
+WATCH = 'say = "watch"\nduration = 1\nreject = "PANIC"\n'
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        (OFF_POWER, BACK_POWER, BOOT),
+        (OFF_POWER, CYCLE, BOOT),
+        (OFF_DATA, BACK_DATA, BOOT),
+        (OFF_POWER, WATCH, BACK_POWER),
+        (OFF_POWER, OFF_POWER, BACK_POWER, BOOT),
+        (OFF_POWER, OFF_DATA, BACK_POWER_QUIET, BACK_DATA, BOOT),
+        (BOOT, OFF_POWER, BACK_POWER, BOOT, OFF_DATA, BACK_DATA, BOOT),
+    ],
+    ids=["power", "cycle-lifts", "data", "watch-while-off", "twice", "both", "twice-apart"],
+)
+def test_an_expect_after_the_matching_on_loads(tmp_path: Path, steps: tuple[str, ...]) -> None:
+    assert hub_steps(tmp_path, *steps)
+
+
+@pytest.mark.parametrize(
+    ("steps", "key"),
+    [
+        ((OFF_POWER, BOOT), "power"),
+        ((OFF_DATA, BOOT), "data"),
+        ((OFF_POWER, BACK_DATA, BOOT), "power"),  # data on does not bring the power back
+        ((OFF_DATA, BACK_POWER, BOOT), "data"),  # power on does not bring the data back
+        ((OFF_POWER, WATCH, BOOT), "power"),
+        ((BOOT, OFF_POWER, BACK_POWER, OFF_DATA, BOOT), "data"),
+        ((OFF_POWER, OFF_DATA, BACK_POWER, BACK_DATA, BOOT), "data"),  # power on leaves data cut
+    ],
+    ids=[
+        "power",
+        "data",
+        "wrong-on-for-power",
+        "wrong-on-for-data",
+        "after-watch",
+        "second-cut",
+        "power-on-leaves-data-cut",
+    ],
+)
+def test_an_expect_while_off_is_a_load_error(
+    tmp_path: Path, steps: tuple[str, ...], key: str
+) -> None:
+    msg = rejected(tmp_path, *steps)
+
+    assert key in msg
+    assert "step" in msg
+
+
+ATTENDED_BACK = 'say = "back"\npower = "on"\nexpect = "boot:"\nattended = true\n'
+ATTENDED_OFF = 'say = "cut"\npower = "off"\nduration = 1\nattended = true\n'
+ATTENDED_BOOT = 'say = "boot"\nexpect = "boot:"\nattended = true\n'
+
+
+def test_the_unattended_run_that_drops_the_on_partner_is_a_load_error(tmp_path: Path) -> None:
+    # The full run is fine (the "on" step is there), but `--unattended` skips it.
+    msg = rejected(tmp_path, OFF_POWER, ATTENDED_BACK, BOOT)
+
+    assert "power" in msg
+
+
+def test_the_attended_run_that_drops_the_on_partner_is_a_load_error(tmp_path: Path) -> None:
+    msg = rejected(tmp_path, ATTENDED_OFF, BACK_POWER, ATTENDED_BOOT)
+
+    assert "power" in msg
+
+
+def test_a_pair_that_survives_every_mode_loads(tmp_path: Path) -> None:
+    assert hub_steps(tmp_path, ATTENDED_OFF, ATTENDED_BACK, ATTENDED_BOOT, BOOT)
+
+
+def test_reset_false_on_an_off_step_is_no_reset(tmp_path: Path) -> None:
+    (step,) = hub_steps(tmp_path, 'say = "cut"\npower = "off"\nduration = 1\nreset = false\n')
+
+    assert (step.power, step.reset) == ("off", False)
+
+
+def test_reset_may_go_with_data_on(tmp_path: Path) -> None:
+    (step,) = hub_steps(tmp_path, 'say = "back"\ndata = "on"\nexpect = "boot:"\nreset = true\n')
+
+    assert (step.data, step.reset) == ("on", True)
+
+
+# -- the `current` step modifier ------------------------------------------------------------------
+
+
+def current_step(table: str, extra: str = "") -> str:
+    return f'say = "draw"\nduration = 3\n{extra}current = {table}\n'
+
+
+def test_current_defaults_to_nothing(tmp_path: Path) -> None:
+    (step,) = hub_steps(tmp_path, WATCH)
+
+    assert step.current is None
+    assert (step.hub_action, step.hub_switch) == (False, False)
+
+
+@pytest.mark.parametrize(
+    ("table", "bounds"),
+    [
+        ("{ min_ma = 60 }", CurrentBounds(min_ma=60.0)),
+        ("{ max_ma = 120.5 }", CurrentBounds(max_ma=120.5)),
+        ("{ peak_ma = 300 }", CurrentBounds(peak_ma=300.0)),
+        ("{ min_ma = 30 }", CurrentBounds(min_ma=30.0)),  # the hub's floor itself
+        (
+            "{ min_ma = 60, max_ma = 120, peak_ma = 300 }",
+            CurrentBounds(min_ma=60.0, max_ma=120.0, peak_ma=300.0),
+        ),
+        ("{ min_ma = 60, max_ma = 60 }", CurrentBounds(min_ma=60.0, max_ma=60.0)),
+        ("{ min_ma = 60, peak_ma = 60 }", CurrentBounds(min_ma=60.0, peak_ma=60.0)),
+        ("{ max_ma = 20, peak_ma = 20 }", CurrentBounds(max_ma=20.0, peak_ma=20.0)),
+    ],
+)
+def test_current_bounds_are_read(tmp_path: Path, table: str, bounds: CurrentBounds) -> None:
+    (step,) = hub_steps(tmp_path, current_step(table))
+
+    assert step.current == bounds
+    assert step.hub_action
+    assert not step.hub_switch  # nothing is switched: the hub is only read
+
+
+def test_a_current_step_needs_the_hub_but_switches_nothing(tmp_path: Path) -> None:
+    sampled, cut, plain = hub_steps(
+        tmp_path,
+        current_step("{ min_ma = 60 }"),
+        OFF_POWER,
+        WATCH,
+    )
+
+    assert (sampled.hub_action, sampled.hub_switch) == (True, False)
+    assert (cut.hub_action, cut.hub_switch) == (True, True)
+    assert (plain.hub_action, plain.hub_switch) == (False, False)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        'power = "off"\n',
+        'power = "cycle"\n',
+        'data = "off"\n',
+        "reset = true\n",
+        'run = ["echo"]\n',
+        'probe = ["tail"]\n',
+        "optional = true\n",
+        "attended = true\n",
+        'reject = "PANIC"\n',
+    ],
+    ids=[
+        "power-off",
+        "power-cycle",
+        "data-off",
+        "reset",
+        "run",
+        "probe",
+        "optional",
+        "attended",
+        "reject",
+    ],
+)
+def test_current_is_allowed_with_the_other_duration_modifiers(tmp_path: Path, extra: str) -> None:
+    steps = hub_steps(tmp_path, current_step("{ min_ma = 60 }", extra))
+
+    assert steps[0].current == CurrentBounds(min_ma=60.0)
+
+
+def test_current_may_sit_on_a_data_off_step_and_keep_its_switch(tmp_path: Path) -> None:
+    (step,) = hub_steps(tmp_path, current_step("{ max_ma = 50 }", 'data = "off"\n'))
+
+    assert step.data == "off"
+    assert step.hub_switch
+
+
+@pytest.mark.parametrize(
+    "table",
+    ["{ min_ma = 29 }", "{ min_ma = 29.9 }", "{ min_ma = 1 }"],
+)
+def test_a_min_below_the_hub_floor_is_refused(tmp_path: Path, table: str) -> None:
+    msg = rejected(tmp_path, current_step(table))
+
+    assert "step 1" in msg
+    assert "current" in msg
+    assert "30 mA" in msg
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        "{ min_ma = true }",
+        "{ max_ma = false }",
+        '{ max_ma = "100" }',
+        "{ peak_ma = [1] }",
+        "{ max_ma = nan }",
+        "{ max_ma = inf }",
+        "{ peak_ma = -inf }",
+        "{ max_ma = 0 }",
+        "{ peak_ma = -5 }",
+        "{ min_ma = -40 }",
+        "{ min_ma = 0 }",
+    ],
+    ids=[
+        "min-bool",
+        "max-bool",
+        "max-string",
+        "peak-list",
+        "nan",
+        "inf",
+        "minus-inf",
+        "max-zero",
+        "peak-negative",
+        "min-negative",
+        "min-zero",
+    ],
+)
+def test_a_bound_must_be_a_positive_finite_number(tmp_path: Path, table: str) -> None:
+    msg = rejected(tmp_path, current_step(table))
+
+    assert "step 1" in msg
+    assert "current" in msg or "_ma" in msg
+
+
+def test_max_above_peak_could_never_trigger_the_peak(tmp_path: Path) -> None:
+    msg = rejected(tmp_path, current_step("{ max_ma = 200, peak_ma = 100 }"))
+
+    assert "step 1" in msg
+    assert "peak" in msg
+
+
+@pytest.mark.parametrize(
+    "table",
+    ["{ min_ma = 100, max_ma = 50 }", "{ min_ma = 100, peak_ma = 50 }"],
+)
+def test_min_must_not_exceed_max_or_peak(tmp_path: Path, table: str) -> None:
+    msg = rejected(tmp_path, current_step(table))
+
+    assert "step 1" in msg
+    assert "min_ma" in msg
+
+
+@pytest.mark.parametrize(
+    "table",
+    ["{}", "{ avg_ma = 60 }", "{ min_ma = 60, mean_ma = 70 }", '"60"', "60", "[60]"],
+    ids=["empty", "unknown-key", "known-and-unknown", "string", "number", "list"],
+)
+def test_current_must_be_a_table_with_known_keys_and_something_in_it(
+    tmp_path: Path, table: str
+) -> None:
+    msg = rejected(tmp_path, current_step(table))
+
+    assert "step 1" in msg
+    assert "current" in msg
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'say = "s"\nexpect = "x"\ncurrent = { min_ma = 60 }\n',
+        'say = "s"\nconfirm = "ok?"\ncurrent = { min_ma = 60 }\n',
+    ],
+    ids=["expect", "confirm"],
+)
+def test_current_needs_a_duration(tmp_path: Path, body: str) -> None:
+    msg = rejected(tmp_path, body)
+
+    assert "step 1" in msg
+    assert "current" in msg
+    assert "duration" in msg
+
+
+# -- `{port}` while the board has no port ---------------------------------------------------------
+
+HOOK_PORT = 'say = "hook"\nrun = ["hook", "{port}"]\nduration = 1\n'
+PROBE_PORT = 'say = "probe"\nprobe = ["tail", "{port}"]\nduration = 1\n'
+HOOK_PLAIN = 'say = "hook"\nrun = ["hook", "now"]\nduration = 1\n'
+PROBE_PLAIN = 'say = "probe"\nprobe = ["tail"]\nduration = 1\n'
+
+
+@pytest.mark.parametrize("action", [HOOK_PORT, PROBE_PORT], ids=["run", "probe"])
+@pytest.mark.parametrize(
+    ("steps", "key"),
+    [
+        ((OFF_POWER, "{}", BACK_POWER_QUIET), "power"),
+        ((OFF_DATA, "{}", BACK_DATA), "data"),
+        ((OFF_POWER, WATCH, "{}", BACK_POWER_QUIET), "power"),
+        ((BOOT, OFF_POWER, BACK_POWER, OFF_DATA, "{}", BACK_DATA), "data"),
+    ],
+    ids=["power", "data", "after-watch", "second-cut"],
+)
+def test_a_port_placeholder_while_the_board_is_cut_is_a_load_error(
+    tmp_path: Path, action: str, steps: tuple[str, ...], key: str
+) -> None:
+    msg = rejected(tmp_path, *(action if s == "{}" else s for s in steps))
+
+    assert "{port}" in msg
+    assert key in msg
+    assert "step" in msg
+
+
+@pytest.mark.parametrize("action", [HOOK_PORT, PROBE_PORT], ids=["run", "probe"])
+def test_a_port_placeholder_in_one_mode_only_is_still_a_load_error(
+    tmp_path: Path, action: str
+) -> None:
+    # the "on" partner is attended: an `--unattended` run drops it and keeps the hook
+    msg = rejected(tmp_path, OFF_POWER, action, ATTENDED_BACK)
+
+    assert "{port}" in msg
+
+
+@pytest.mark.parametrize("plain", [HOOK_PLAIN, PROBE_PLAIN], ids=["run", "probe"])
+def test_a_command_without_a_port_placeholder_may_run_while_the_board_is_cut(
+    tmp_path: Path, plain: str
+) -> None:
+    assert hub_steps(tmp_path, OFF_POWER, plain, BACK_POWER_QUIET)
+    assert hub_steps(tmp_path, OFF_DATA, plain, BACK_DATA)
+
+
+@pytest.mark.parametrize("action", [HOOK_PORT, PROBE_PORT], ids=["run", "probe"])
+@pytest.mark.parametrize(
+    "steps",
+    [
+        (OFF_POWER, BACK_POWER_QUIET, "{}"),
+        (OFF_DATA, BACK_DATA, "{}"),
+        ("{}", OFF_POWER, BACK_POWER_QUIET),
+        (OFF_POWER, CYCLE, "{}"),
+    ],
+    ids=["after-power-on", "after-data-on", "before-the-cut", "after-cycle"],
+)
+def test_a_port_placeholder_outside_the_cut_loads(
+    tmp_path: Path, action: str, steps: tuple[str, ...]
+) -> None:
+    assert hub_steps(tmp_path, *(action if s == "{}" else s for s in steps))

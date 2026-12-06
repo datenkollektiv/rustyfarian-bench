@@ -12,6 +12,7 @@ import os
 import queue
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import IO, Protocol
 
@@ -19,6 +20,9 @@ import serial
 
 from . import ui
 from .config import ResetMode
+from .device import RESET_GRACE as RESET_GRACE
+from .device import twins
+from .identity import Resolver
 
 
 class LineSource(Protocol):
@@ -50,7 +54,7 @@ def download_hint(line: str) -> str | None:
 # second or two. Outages that end inside this window after the hard reset are the
 # reset itself, not a lost link. A board that never comes back still counts, and so
 # does an unplug that lands inside the window only if it lasts past the window's end.
-RESET_GRACE = 5.0
+# `RESET_GRACE` (5.0 s) lives in `device`; it is re-exported here.
 # How long __enter__ waits for the port to open the first time, so the first step
 # does not race the reader thread.
 FIRST_OPEN_WAIT = 10.0
@@ -62,6 +66,15 @@ PULSE_WAIT = 5.0
 # app or a silent link never waits longer.
 BOOT_QUIET = 1.0
 BOOT_SETTLE = RESET_GRACE
+# A native-USB board that returns after a power or data cut may carry another tty name. After
+# this many seconds missing, the reader asks its resolver (when it has one) where the board is.
+# Timing: the clock starts when the port goes missing, which is the start of the outage;
+# the resolver is first asked after PORT_FOLLOW_AFTER and then every _FOLLOW_EVERY
+# seconds. A board that returns under a new name must do so within RESET_GRACE of the
+# outage's end for its re-enumeration to pass as expected, so keep
+# PORT_FOLLOW_AFTER + _FOLLOW_EVERY well inside RESET_GRACE.
+PORT_FOLLOW_AFTER = 3.0
+_FOLLOW_EVERY = 1.0  # seconds between resolver calls
 
 
 class SerialLines:
@@ -74,8 +87,21 @@ class SerialLines:
         baud: int = 115_200,
         echo: bool = True,
         reset: ResetMode = "rts",
+        identity: Resolver | None = None,
+        stat: Callable[[str], os.stat_result] = os.stat,
     ):
         self.port = port
+        # The board's identity (any example once its USB location is learned): it alone says whether
+        # the name about to be opened or pulsed is the board's, and where the board went.
+        self._identity = identity
+        self._stat = stat
+        # (st_dev, st_ino) of the tty a True trust answer was given for; a swapped board gets
+        # a new node, so the answer is reused only for that very node.
+        self._trusted_node: tuple[int, int] | None = None
+        self._distrust_until = 0.0  # a False answer is kept this long; never a True
+        self._next_follow = 0.0  # the earliest time the identity is asked where the board is
+        self._missing_since: float | None = None
+        self._expected_outage = False
         self.baud = baud
         self.echo = echo
         self._reset_mode = reset
@@ -177,9 +203,41 @@ class SerialLines:
             self._reset_claimed = self._reset_wanted
             return self._reset_claimed
 
+    def set_expected_outage(self, on: bool, *, drain: bool = True) -> None:
+        """A step cut the board's power or data on purpose: its outage is no lost link.
+
+        Turning it off starts the reset grace (the board is booting or re-enumerating) and
+        drops the lines queued before, unless `drain` is false.
+        """
+        with self._outage_lock:
+            self._expected_outage = on
+            if not on:
+                self._ignore_before = time.monotonic() + RESET_GRACE
+        if not on and drain:
+            self.drain()
+
+    def wait_connected(self) -> bool:
+        """Whether the board is connected once its reset grace is over, waiting for it to be.
+
+        True at once while an outage is expected. Otherwise polls until the reader is
+        connected or the grace that `set_expected_outage(False)` started has run out, and
+        answers the state then: a board that never returns is False, however short the
+        step's own watch was. A loss the reader has not polled yet (up to 0.1 s) still
+        reads as connected; a switch-on step follows a cut the reader has already seen.
+        """
+        while True:
+            with self._outage_lock:
+                if self._expected_outage or self._outages[-1][1] is not None:
+                    return True
+                if time.monotonic() >= self._ignore_before:
+                    return False
+            time.sleep(0.05)
+
     def link_lost_since(self, t0: float) -> bool:
         """True if the link was down at any point after `t0`, bar the reset's own blip."""
         with self._outage_lock:
+            if self._expected_outage:
+                return False
             for start, end in self._outages:
                 if end is None:
                     # Still down: the reset's own re-enumeration only counts once its
@@ -227,6 +285,15 @@ class SerialLines:
         while not self._stop.is_set():
             if not os.path.exists(self.port):
                 self._mark_lost()
+                self._note_missing()
+                self._follow_port()
+                time.sleep(0.1)
+                continue
+            self._missing_since = None
+            if not self._port_trusted():
+                # The name is taken by another board and the board's own location is not
+                # listed (yet): opening it would flash-reset or read the wrong device.
+                self._mark_lost()
                 time.sleep(0.1)
                 continue
             s = serial.Serial()
@@ -246,6 +313,7 @@ class SerialLines:
             s.dtr = hold_dtr
             s.rts = False
             buf = b""  # a partial line from a dead handle must not prefix the next one
+            was_open = False
             try:
                 with s:  # SerialBase.__enter__ opens the configured port
                     try:
@@ -262,6 +330,7 @@ class SerialLines:
                         with self._outage_lock:
                             self._ignore_before = time.monotonic() + RESET_GRACE
                     self._mark_connected()
+                    was_open = True
                     if ticket:
                         # A reset() that waited out a dropped link lands here: what was
                         # queued before the drop belongs to the old boot.
@@ -269,6 +338,8 @@ class SerialLines:
                         self._pulse(s, ticket)
                     while not self._stop.is_set():
                         if ticket := self._claim_reset():  # asked for by reset()
+                            if not self._port_trusted():
+                                raise serial.SerialException("port is no longer the board's")
                             with self._outage_lock:
                                 self._ignore_before = time.monotonic() + RESET_GRACE
                             self.drain()
@@ -287,7 +358,80 @@ class SerialLines:
                             self._emit(raw)
             except (serial.SerialException, OSError):
                 self._mark_lost()
+                if was_open:
+                    self._note_missing()  # a handle that died: the name may change hands now
                 time.sleep(0.1)
+
+    def _node(self) -> tuple[int, int] | None:
+        try:
+            st = self._stat(self.port)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino)
+
+    def _note_missing(self) -> None:
+        """The port vanished: no earlier trust answer holds any more."""
+        self._trusted_node = None
+        if self._identity is not None:
+            self._identity.note_missing()
+
+    def _follow_port(self) -> None:
+        """Reopen the board under its new tty name once it has been missing a while."""
+        if self._identity is None:
+            return
+        now = time.monotonic()
+        if self._missing_since is None:
+            self._missing_since = now
+        if now - self._missing_since <= PORT_FOLLOW_AFTER or now < self._next_follow:
+            return
+        self._move_to_board()
+
+    def _port_trusted(self) -> bool:
+        """With an identity: whether the name about to be opened or pulsed is the board's.
+
+        A True answer is reused only for the same device node (`st_dev`, `st_ino`) and until the
+        port is missed; a failed stat, another node or a missed port asks the identity afresh. A
+        False one is kept for `_FOLLOW_EVERY` seconds, so a wrong name is not listed every 0.1 s.
+        A name that is not the board's sends the reader to look for the board. Without an
+        identity: True.
+        """
+        identity = self._identity
+        if identity is None:
+            return True
+        node = self._node()
+        if node is not None and node == self._trusted_node:
+            return True
+        now = time.monotonic()
+        if now < self._distrust_until:
+            return False
+        if identity.trust(self.port):
+            self._trusted_node = node
+            return True
+        self._trusted_node = None
+        self._distrust_until = now + _FOLLOW_EVERY
+        self._move_to_board()
+        return False
+
+    def _move_to_board(self) -> None:
+        """Ask the identity where the board is; take another existing tty it names."""
+        if self._identity is None:
+            return
+        self._next_follow = time.monotonic() + _FOLLOW_EVERY
+        try:
+            new = self._identity.follow()
+        except Exception:  # a failing lookup must not kill the reader
+            return
+        if new and new not in twins(self.port) and os.path.exists(new):
+            ui.info(f"port moved: {self.port} → {new}")
+            self.port = new
+            self._missing_since = None
+            self._trusted_node = None
+            self._distrust_until = 0.0
+
+    @property
+    def current_port(self) -> str:
+        """The port the reader opens now: `port`, or where it followed the board to."""
+        return self.port
 
     def _pulse(self, s: serial.Serial, ticket: int) -> None:
         """Reset the board, serving every request up to `ticket` (read before the pulse)."""

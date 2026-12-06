@@ -9,10 +9,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - The bench host installs `ntpsec-ntpdig`, so `ntpdig <server>` queries an NTP server by hand; Trixie has no `sntp`.
+- A `duration` step takes `current = { min_ma, max_ma, peak_ma }`: the hub samples the board's current over the window, the mean and the peak are judged, and the samples go to a `.current<N>.csv` beside the log.
+- Scenario steps take `power = "cycle"|"off"|"on"` (with `power_off_s`) and `data = "off"|"on"`: a cold boot, a power loss or a lost USB host on the board's SmartUSBHub channel; every touched channel is restored at the end, and results record `hub = { channel, power, data }`; a timed window after a switch-on fails when the board has not reconnected by the end of the reset grace, however short the window.
+- `rustyfarian-bench hub status|map|power|data|measure` and `just hub-*` drive a SmartUSBHub: per-channel power and data, voltage and current, and a learned channel-to-USB-location map (`hub-map.toml`); a map that gives two channels one location is refused, and a `hub map` that sees it keeps the old file.
 
 ### Changed
 
-- The README's pinned tag follows the package version, checked by `just verify`; the workflows use `actions/checkout@v7`, the family pin.
+- After a hub step a board is known by its USB location and MAC; every flash, hook, prompt, teardown command and the serial reader use only a port confirmed that way, and `--port` becomes a starting hint once a location is known (ADR-005); the location is read before the flash, the tty is taken from it after the flash (a board that is not back there fails the example), and later examples without hub steps use it too; a hub example without a location never takes a detected board from the cache but probes it first, a board with no known MAC is only looked for at its location, `--detect-timeout` bounds the whole search at a learned location (no probe starts after it, the first one included; out of time, the message names the configured budget), and every board's port is checked against the hub's control port (a `detect = false` board's also against its `usb_id`/`usb_serial`) right before every flash, cached or given by `--port`; a teardown command whose port cannot be looked up is skipped without losing the result row; a refused port never reaches the result or a teardown command (teardown commands that need `{port}`, `{chip}` or `{mac}` are skipped then).
+- `just test` forwards its arguments quoted, so `-k "a or b"` works.
+- Board detection and `serve`'s board list skip a SmartUSBHub control port (`1a86:fe0c`), so espflash never probes it, nor does a board's `usb_id` match it; `--port` pointing at it ends the run with an error, also for a `detect = false` board, and a board configured with `usb_id = "1a86:fe0c"` is a config error.
+- The README's pinned tag follows the package version, checked by `just verify`; a `.devN` version may pin the last release below it, so `pi-provision-dev` works between releases; the workflows use `actions/checkout@v7`, the family pin.
 
 ## [0.9.0] - 2026-11-24
 

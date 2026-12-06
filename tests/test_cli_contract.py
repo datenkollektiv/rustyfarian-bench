@@ -1,10 +1,11 @@
 """Guard the CLI contract that consumer repos rely on.
 
-The snapshot is the surface as of v0.7.0. Changes must be additive: the only
-allowed additions are `--status-file` and `--parts` on `serve` and a `kiosk` subcommand, and
-both are optional here so the guard can land before them. The `kiosk` options
-are not in the snapshot, so `test_kiosk_has_its_options` pins them. Anything
-else that appears or disappears fails. `flash` (remote flash only v1) is pinned in the snapshot.
+The snapshot is the surface as of v0.7.0. Changes must be additive: the only allowed
+additions are `--status-file` and `--parts` on `serve`, a `kiosk` subcommand and a `hub`
+subcommand, and all are optional here so the guard can land before them. The `kiosk` and
+`hub` options are not in the snapshot, so `test_kiosk_has_its_options` and
+`test_hub_has_its_actions_and_shared_options` pin them. Anything else that appears or
+disappears fails. `flash` (remote flash only v1) is pinned in the snapshot.
 """
 
 import argparse
@@ -68,7 +69,7 @@ SNAPSHOT_POSITIONALS: dict[str, list[str]] = {
 }
 
 # Additive entries that may (not must) be present.
-OPTIONAL_COMMANDS = {"kiosk"}
+OPTIONAL_COMMANDS = {"kiosk", "hub"}
 OPTIONAL_OPTIONS = {"serve": {"--status-file", "--parts"}}
 
 
@@ -146,6 +147,21 @@ def test_kiosk_has_its_options(parser: argparse.ArgumentParser) -> None:
         "--png-dir",
     }
     assert _positionals(_subparsers(parser)["kiosk"]) == []
+
+
+def test_hub_has_its_actions_and_shared_options(parser: argparse.ArgumentParser) -> None:
+    hub = _subparsers(parser)["hub"]
+    assert _options(hub) == set()
+    actions = _subparsers(hub)
+    assert set(actions) == {"status", "map", "power", "data", "measure"}
+    shared = {"--port", "--serial", "--map"}
+    for name, action in actions.items():
+        assert shared <= _options(action), name
+    assert _options(actions["map"]) - shared == {"--force", "--status-file"}
+    assert _options(actions["measure"]) - shared == {"--seconds"}
+    assert _positionals(actions["power"]) == ["channel", "state"]
+    assert _positionals(actions["data"]) == ["channel", "state"]
+    assert _positionals(actions["measure"]) == ["channel"]
 
 
 UNITS = Path(__file__).parent.parent / "deploy" / "ansible" / "roles"

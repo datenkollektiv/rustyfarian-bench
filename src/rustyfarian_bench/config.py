@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+HUB_FLOOR_MA = 30  # below this the SmartUSBHub reads 0 mA
+
 
 class ConfigError(Exception):
     """The bench definition is missing or malformed."""
@@ -61,6 +63,9 @@ class Board:
     committed_baud: int = 115_200
 
 
+# `device.HUB_USB_ID` as text; `device` imports this module, so it cannot be imported here.
+_HUB_USB_ID = "1a86:fe0c"
+
 # Board keys `bench/bench.local.toml` may set: values that differ between machines.
 LOCAL_BOARD_KEYS = frozenset({"mac", "usb_id", "usb_serial", "baud"})
 
@@ -71,6 +76,15 @@ MAC = re.compile(r"[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}")
 PROBE_FIELDS = frozenset({"port", "example", "board", "chip", "mac"})
 # Placeholders a scenario's `setup` may use: it runs before the board is detected.
 SETUP_FIELDS = frozenset({"example", "board"})
+
+
+@dataclass(frozen=True)
+class CurrentBounds:
+    """What a `current` step demands of the supply current, in mA; unset bounds are not judged."""
+
+    min_ma: float | None = None
+    max_ma: float | None = None
+    peak_ma: float | None = None
 
 
 @dataclass(frozen=True)
@@ -95,6 +109,11 @@ class Step:
     - `serial_reject`: with `probe`, a pattern that fails the step when a serial line matches it.
     - `run`: a host command (argv) run once the step starts, before it is judged; same
       placeholders as `probe`. A failing command fails the step. `run_timeout` bounds it.
+    - `power`: switch the board's SmartUSBHub channel before the step is judged: `"cycle"` (off
+      for `power_off_s` seconds, then on), `"off"` or `"on"`. `data` switches the channel's data
+      lines (`"off"` / `"on"`). An "off" step only watches (`duration`), as the board is gone.
+    - `current`: on a `duration` step, judge the channel's supply current over the window:
+      `min_ma` / `max_ma` bound the mean, `peak_ma` the highest sample.
 
     `say` and `confirm` take the same placeholders, `{mac}` included; a value that is missing
     at run time shows as a marker such as `{ip}?` and never fails the prompt. A literal brace
@@ -119,6 +138,20 @@ class Step:
     run: tuple[str, ...] = ()
     run_timeout: float = 30.0
     serial_reject: str | None = None
+    power: Literal["cycle", "off", "on"] | None = None
+    power_off_s: float = 2.0
+    data: Literal["off", "on"] | None = None
+    current: CurrentBounds | None = None
+
+    @property
+    def hub_action(self) -> bool:
+        """The step needs the hub: it switches power or data lines, or reads the current."""
+        return self.power is not None or self.data is not None or self.current is not None
+
+    @property
+    def hub_switch(self) -> bool:
+        """The step switches the channel's power or data lines."""
+        return self.power is not None or self.data is not None
 
     @property
     def needs_person(self) -> bool:
@@ -402,6 +435,10 @@ def _parse_step(raw: Any, where: str, captures: frozenset[str] = frozenset()) ->
         "run",
         "run_timeout",
         "serial_reject",
+        "power",
+        "power_off_s",
+        "data",
+        "current",
     }
     unknown = set(raw) - known
     if unknown:
@@ -409,6 +446,7 @@ def _parse_step(raw: Any, where: str, captures: frozenset[str] = frozenset()) ->
     say = _text(raw, "say", where)
     if say is None:
         raise ConfigError(f"{where}: missing 'say'")
+    power, power_off_s, data = _hub_keys(raw, where)
     expect: tuple[str, ...] = ()
     if "expect" in raw:
         expect = _str_tuple(raw["expect"], f"{where}: expect")
@@ -462,6 +500,7 @@ def _parse_step(raw: Any, where: str, captures: frozenset[str] = frozenset()) ->
             raise ConfigError(f"{where}: 'run_timeout' needs 'run'")
         if run_timeout <= 0:
             raise ConfigError(f"{where}: 'run_timeout' must be > 0")
+    current = _current_keys(raw, where)
     return Step(
         say=say,
         expect=expect,
@@ -478,7 +517,125 @@ def _parse_step(raw: Any, where: str, captures: frozenset[str] = frozenset()) ->
         run=run,
         run_timeout=run_timeout,
         serial_reject=serial_reject,
+        power=power,
+        power_off_s=power_off_s,
+        data=data,
+        current=current,
     )
+
+
+def _current_keys(raw: dict[str, Any], where: str) -> CurrentBounds | None:
+    """The `current` table of a step, checked; None when the step has none."""
+    if "current" not in raw:
+        return None
+    table = raw["current"]
+    here = f"{where}: current"
+    if not isinstance(table, dict):
+        raise ConfigError(f"{here} must be a table, e.g. {{ min_ma = 60 }}")
+    if not table:
+        raise ConfigError(f"{here} must set at least one of min_ma, max_ma, peak_ma")
+    if bad := sorted(set(table) - {"min_ma", "max_ma", "peak_ma"}):
+        raise ConfigError(f"{here} has unknown keys {bad}; allowed: min_ma, max_ma, peak_ma")
+    if "duration" not in raw:
+        raise ConfigError(f"{here} needs 'duration': the current is judged over a watch window")
+    values: dict[str, float | None] = {}
+    for key in ("min_ma", "max_ma", "peak_ma"):
+        value = _number(table, key, None, f"{here}.{key}")
+        if value is not None and value <= 0:
+            raise ConfigError(f"{here}.{key} must be > 0")
+        values[key] = value
+    low, high, peak = values["min_ma"], values["max_ma"], values["peak_ma"]
+    if low is not None and low < HUB_FLOOR_MA:
+        raise ConfigError(
+            f"{here}.min_ma must be >= {HUB_FLOOR_MA}: the hub reads 0 below {HUB_FLOOR_MA} mA"
+        )
+    if low is not None and high is not None and low > high:
+        raise ConfigError(f"{here}: min_ma must not exceed max_ma")
+    if high is not None and peak is not None and high > peak:
+        raise ConfigError(
+            f"{here}: max_ma must not exceed peak_ma: a mean cannot pass max_ma and still "
+            "reach peak_ma, so the peak bound could never trigger"
+        )
+    if low is not None and peak is not None and low > peak:
+        raise ConfigError(f"{here}: min_ma must not exceed peak_ma")
+    return CurrentBounds(min_ma=low, max_ma=high, peak_ma=peak)
+
+
+def _hub_keys(
+    raw: dict[str, Any], where: str
+) -> tuple[Literal["cycle", "off", "on"] | None, float, Literal["off", "on"] | None]:
+    """The `power`, `power_off_s` and `data` keys of a step, checked against each other."""
+    power: Literal["cycle", "off", "on"] | None = None
+    data: Literal["off", "on"] | None = None
+    if "power" in raw:
+        value = raw["power"]
+        if value == "cycle" or value == "off" or value == "on":
+            power = value
+        else:
+            raise ConfigError(f'{where}: \'power\' must be one of "cycle", "off", "on"')
+    if "data" in raw:
+        value = raw["data"]
+        if value == "off" or value == "on":
+            data = value
+        else:
+            raise ConfigError(f'{where}: \'data\' must be one of "off", "on"')
+    if power is not None and raw.get("reset") is True:
+        raise ConfigError(f"{where}: 'power' cannot be combined with 'reset'")
+    if power is not None and data is not None:
+        raise ConfigError(f"{where}: 'power' cannot be combined with 'data'")
+    if "power_off_s" in raw and power != "cycle":
+        raise ConfigError(f"{where}: 'power_off_s' needs power = \"cycle\"")
+    off_s = _number(raw, "power_off_s", 2.0, where)
+    assert off_s is not None
+    if off_s <= 0:
+        raise ConfigError(f"{where}: 'power_off_s' must be > 0")
+    if power == "off" or data == "off":
+        key = "power" if power == "off" else "data"
+        if "duration" not in raw:
+            raise ConfigError(f"{where}: '{key} = \"off\"' needs 'duration'")
+        for other in (
+            "expect",
+            "confirm",
+            "reset",
+            "probe",
+            "run",
+            "reject",
+            "settle",
+            "serial_reject",
+        ):
+            # `reset = false` is no reset: only a truthy value conflicts
+            if other in raw and (other != "reset" or raw[other]):
+                raise ConfigError(f"{where}: '{key} = \"off\"' cannot be combined with '{other}'")
+    return power, off_s, data
+
+
+def _check_outage(steps: tuple[Step, ...], where: str) -> None:
+    """An `expect` step may not run while the board is powered or data-cut off.
+
+    Judged for every mode's selected steps, so `--unattended` cannot drop an "on" partner.
+    """
+    for mode in (None, "unattended", "attended"):
+        power_off = data_off = False
+        for i, step in enumerate(steps, 1):
+            # the steps a run in `mode` covers, as `runner.steps_for` selects them
+            if mode is not None and step.needs_person != (mode == "attended"):
+                continue
+            if step.power is not None:
+                power_off = step.power == "off"
+            if step.data is not None:
+                data_off = step.data == "off"
+            if step.expect and (power_off or data_off):
+                what = 'power = "off"' if power_off else 'data = "off"'
+                raise ConfigError(
+                    f"{where} step {i}: 'expect' after {what} and before its \"on\" step"
+                    + (f" ({mode} run)" if mode else "")
+                )
+            if (power_off or data_off) and "port" in placeholders((*step.run, *step.probe)):
+                cut = "power" if power_off else "data"
+                raise ConfigError(
+                    f"{where} step {i}: `{{port}}` while the board's {cut} is cut; "
+                    "the board has no port then" + (f" ({mode} run)" if mode else "")
+                )
 
 
 def _commands(
@@ -521,6 +678,8 @@ def _parse_board(
     usb_serial = _text(raw, "usb_serial", where)
     if usb_id is not None and not re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{4}", usb_id):
         raise ConfigError(f"{where}.usb_id: expected 'vid:pid' in hex, e.g. '0403:6001'")
+    if usb_id is not None and usb_id.lower() == _HUB_USB_ID:
+        raise ConfigError(f"{where}.usb_id: {usb_id} is the SmartUSBHub control port, not a board")
     if usb_serial is not None and usb_id is None:
         raise ConfigError(f"{where}.usb_serial: needs usb_id")
     if usb_id is not None and detect:
@@ -655,6 +814,7 @@ def load(repo: Path) -> BenchConfig:
                 raise ConfigError(f"{where}: a step sets 'reset', but board {key} has reset = none")
             if not steps:
                 raise ConfigError(f"{where}: no [[step]] entries")
+            _check_outage(steps, where)
             scenarios.append(
                 Scenario(
                     name=path.stem,
