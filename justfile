@@ -44,8 +44,9 @@ smoke-install:
 
 # run the unit tests (all extras, so the serve tests can import fastapi)
 [group('dev')]
+[positional-arguments]
 test *args:
-    {{ uv_run }} --all-extras pytest {{ args }}
+    {{ uv_run }} --all-extras pytest "$@"
 
 # lint with ruff
 [group('dev')]
@@ -165,6 +166,36 @@ boards *args:
 [positional-arguments]
 flash *args:
     {{ uv_run }} rustyfarian-bench flash "$@"
+
+# show the SmartUSBHub's firmware and each channel's power, data, voltage, current and location: `just hub-status --serial SN`
+[group('bench')]
+[positional-arguments]
+hub-status *args:
+    {{ uv_run }} rustyfarian-bench hub status "$@"
+
+# learn which hub channel feeds which USB location; cuts power to every board on the hub for a few seconds: `just hub-map --force`
+[group('bench')]
+[positional-arguments]
+hub-map *args:
+    {{ uv_run }} rustyfarian-bench hub map "$@"
+
+# switch a hub channel's power (on, off, cycle): `just hub-power 1 cycle`
+[group('bench')]
+[positional-arguments]
+hub-power *args:
+    {{ uv_run }} rustyfarian-bench hub power "$@"
+
+# connect or disconnect a hub channel's USB data lines: `just hub-data 1 off`
+[group('bench')]
+[positional-arguments]
+hub-data *args:
+    {{ uv_run }} rustyfarian-bench hub data "$@"
+
+# poll a hub channel's current, 5 s unless given: `just hub-measure 1 --seconds 10`
+[group('bench')]
+[positional-arguments]
+hub-measure *args:
+    {{ uv_run }} rustyfarian-bench hub measure "$@"
 
 # --- bench host (deploy/README.md): pins, then recipes -------------------------
 

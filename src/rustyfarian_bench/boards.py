@@ -101,6 +101,8 @@ def list_ports() -> list[PortInfo]:
         device_name: str = p.device
         if device_name.startswith(_NOT_BOARDS):
             continue
+        if device.is_hub_port(p.vid, p.pid):
+            continue  # the SmartUSBHub control port is not a board
         if p.vid is None and not device_name.startswith(device.PORT_PREFIXES):
             continue
         # macOS lists each device as tty.* and cu.*; cu.* is the one to open.

@@ -6,6 +6,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 from . import ui
 from .commands import CommandRecord
@@ -25,6 +26,9 @@ class StepResult:
     evidence: tuple[str, ...] = ()  # the line each `expect` pattern matched, in order
     run: CommandRecord | None = None  # the host command the step ran before judging
     lacked: tuple[str, ...] = ()  # prompt fields with no value, shown as `{name}?`
+    # {"channel", "power", "data"} of a step with a hub modifier, also when the action failed.
+    hub: dict[str, Any] | None = None
+    error: bool = False  # a bench fault (hub missing, unmapped), not a firmware fault
 
     @property
     def counts_as_pass(self) -> bool:
@@ -138,8 +142,10 @@ def run_step(
 
     if step.duration is not None:
         # Watch-only steps judge what happens from now on, not the backlog; a reset step's
-        # backlog is already the new boot (the reset dropped the old one).
-        if not (step.reset or step.run):
+        # backlog is already the new boot (the reset dropped the old one). A hub "on" or
+        # "cycle" step is the same: `HubSteps.apply` drained right before switching on, so
+        # its backlog is what came after the switch (a new boot, or a reboot after data on).
+        if not (step.reset or step.run or step.power in ("on", "cycle") or step.data == "on"):
             lines.drain()
         seconds = step.duration if duration is None else duration
         # An operator-chosen length is recorded next to the scenario's, so results stay comparable.

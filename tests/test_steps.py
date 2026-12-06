@@ -63,6 +63,21 @@ def test_duration_drains_backlog_then_passes() -> None:
     assert lines.drained == 1
 
 
+@pytest.mark.parametrize(
+    "hub",
+    [{"power": "on"}, {"power": "cycle"}, {"data": "on"}],
+    ids=["power-on", "cycle", "data-on"],
+)
+def test_a_hub_on_step_judges_its_backlog(hub: dict[str, str]) -> None:
+    # HubSteps drained right before switching on: what is queued now came after the switch,
+    # e.g. a reboot banner after the data lines came back, and the reject must see it.
+    lines = FakeLines("rst:0x15 (USB_UART_HPSYS)")
+    step = Step(say="back", duration=0.3, reject=r"rst:0x", **hub)  # type: ignore[arg-type]
+    res = run_step(step, lines, never)
+    assert not res.ok and "rst:0x" in res.detail
+    assert lines.drained == 0
+
+
 def test_optional_miss_counts_as_pass() -> None:
     step = Step(say="banner", expect=("banner",), timeout=0.2, optional=True)
     res = run_step(step, FakeLines(), never)

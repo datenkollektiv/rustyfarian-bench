@@ -1,6 +1,6 @@
 # Roadmap — rustyfarian-bench
 
-Last updated: November 2026
+Last updated: December 2026
 
 Guided, rerunnable hardware bench tests for the rustyfarian ESP32 crates.
 Items flow Long term → Mid term → Near term → Ready → done; Ready items have a feature doc in `docs/features/`.
@@ -9,6 +9,7 @@ Items flow Long term → Mid term → Near term → Ready → done; Ready items 
 timeline
     title rustyfarian-bench
     section Ready
+        Smart USB hub (feature-doc) : `power`, `data` and `current` step modifiers drive a SmartUSBHub on the bench host, for cold boots, power loss, a lost USB host and current checks; the hub's control port is never probed as a board
         Remote bench auth (feature-doc) : bearer tokens over TLS on the `serve` API, the token reaching the devcontainer through `remoteEnv` like the Claude token
         Remote flash keeps NVS (feature-doc) : `serve` writes the merged image by its partition table, so NVS survives a remote job and an uploaded NVS image provisions a device over the bench, which rgb-clock's provisioned checks need
         Remote flash only (feature-doc) : `POST /flash` and `just pi-flash --part NAME IMAGE` write a snapshot to one bench board and pass on its boot banner, replacing the SSH copy-and-flash workaround; built, awaiting the Pi run

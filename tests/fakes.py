@@ -13,11 +13,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, TracebackType
-from typing import IO, TYPE_CHECKING
+from typing import IO, TYPE_CHECKING, NoReturn
 
 import pytest
 
 from rustyfarian_bench import probe_lines
+from rustyfarian_bench.hub import SmartUSBHub
+from rustyfarian_bench.hubsteps import CurrentSampler
 
 if TYPE_CHECKING:  # the module is new: tests that never run a command need not import it
     from rustyfarian_bench.commands import CommandRecord
@@ -75,6 +77,60 @@ class FakeLines:
         self, et: type[BaseException] | None, ev: BaseException | None, tb: TracebackType | None
     ) -> None:
         self.exited += 1
+
+
+class HubLines(FakeLines):
+    """FakeLines for a run with hub steps: it knows `set_expected_outage`, like SerialLines.
+
+    While an outage is expected a lost link is not reported (`lost` is what it would report
+    otherwise). Ending the outage drops the queued lines (unless `drain=False`) and queues
+    `after_on`, the boot banner of a board that just got its power back. Every call, `drain`
+    included, goes to `events`, which a test shares
+    with `FakeHub.events` to see the order of the hub's and the reader's side.
+    """
+
+    def __init__(
+        self,
+        *lines: str,
+        after_on: Sequence[str] = (),
+        events: Timeline | None = None,
+        echo: bool = True,
+    ):
+        super().__init__(*lines, echo=echo)
+        self.after_on = tuple(after_on)
+        self.events: Timeline = events if events is not None else []
+        self.outage = False
+        self.outage_calls: list[bool] = []
+        self.connected = True  # what `wait_connected` reports
+        self.never_reconnects = False  # a switch-on leaves the board disconnected
+
+    def drain(self) -> None:
+        self.events.append("drain")
+        super().drain()
+
+    def set_expected_outage(self, on: bool, *, drain: bool = True) -> None:
+        self.outage = on
+        self.outage_calls.append(on)
+        self.events.append("outage on" if on else "outage off")
+        if not on:
+            if drain:
+                self.drain()
+            self.queue.extend(self.after_on)
+            if self.never_reconnects:
+                self.connected = False
+
+    def wait_connected(self) -> bool:
+        return self.connected
+
+    def link_lost_since(self, t0: float) -> bool:
+        self.lost_since_args.append(t0)
+        return self.lost and not self.outage
+
+    def __exit__(
+        self, et: type[BaseException] | None, ev: BaseException | None, tb: TracebackType | None
+    ) -> None:
+        self.events.append("lines exit")
+        super().__exit__(et, ev, tb)
 
 
 class FakeProbeLines(FakeLines):
@@ -542,3 +598,241 @@ def with_header(chip_id: int, at: int, size: int = 0x9000, *, base: bytes | None
     image[at] = 0xE9
     image[at + 12 : at + 14] = chip_id.to_bytes(2, "little")
     return bytes(image)
+
+
+# -- the SmartUSBHub ------------------------------------------------------------------------------
+
+
+def hub_frame(cmd: int, ch: int, value: int = 0) -> bytes:
+    """A V1 frame, built here and not by `hub.encode`, so a wrong encoder cannot hide itself."""
+    return bytes([0x55, 0x5A, cmd, ch, value, (cmd + ch + value) & 0xFF])
+
+
+def hub_wide(cmd: int, ch: int, value: int) -> bytes:
+    hi, lo = value >> 8, value & 0xFF
+    return bytes([0x55, 0x5A, cmd, ch, hi, lo, (cmd + ch + hi + lo) & 0xFF])
+
+
+def forbid_real_serial(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make a real `serial.Serial` fail loudly: a hub test must never touch a device node."""
+    import serial
+
+    def refuse(*args: object, **kwargs: object) -> NoReturn:
+        raise AssertionError("a test opened a real serial port")
+
+    monkeypatch.setattr(serial, "Serial", refuse)
+
+
+@dataclass(frozen=True)
+class ListedPort:
+    """What `serial.tools.list_ports.comports()` yields, as far as the bench reads it."""
+
+    device: str
+    vid: int | None = None
+    pid: int | None = None
+    serial_number: str | None = None
+    location: str | None = None
+
+
+HUB_PORT = ListedPort("/dev/cu.usbmodem-hub", 0x1A86, 0xFE0C, "2B98BDDFC1ECABCD", "1-1")
+
+
+class FakeHubSerial:
+    """The serial side of a FakeHub: a write is answered like the real hub would answer it."""
+
+    def __init__(self, hub: FakeHub):
+        self.hub = hub
+        self.closed = False
+        self.buffer = b""
+        self.resets = 0
+
+    def write(self, data: bytes) -> int:
+        self.hub.requests.append(bytes(data))
+        self.buffer += self.hub.react(bytes(data))
+        return len(data)
+
+    def read(self, size: int) -> bytes:
+        gate = self.hub.read_gate
+        if gate is not None:
+            self.hub.read_entered.set()
+            gate.wait(5.0)  # a test holds one exchange open, to see who else gets in
+        out, self.buffer = self.buffer[:size], self.buffer[size:]
+        if not out:
+            self.hub.clock_now += self.hub.timeout_cost  # a read that times out takes time
+        return out
+
+    def reset_input_buffer(self) -> None:
+        self.resets += 1
+        self.buffer = b""
+
+    def close(self) -> None:
+        self.closed = True
+        self.hub.closed += 1
+
+
+class FakeHub:
+    """A scripted SmartUSBHub: four channels, a port list and the hub's real reply bytes.
+
+    `opener` is what `SmartUSBHub(..., opener=...)` takes. Knobs: `silent` (no reply at all),
+    `silent_requests` (the first N requests get none), `busy` (open fails with EBUSY),
+    `ignore_channels` (a power set is echoed but does nothing), `interlock` (every power set is
+    refused with `55 5a 01 ff ff ff`), `shared_location` (powering channel 1 off also takes the
+    device of channel 2 away), `unsolicited` (bytes the hub sends before the next reply).
+    `sleep` and `clock` are injected into the code under test and never wait for real.
+    """
+
+    timeout_cost = 0.2
+    request_cost = 0.02
+
+    def __init__(self, *, silent: bool = False, busy: bool = False) -> None:
+        self.silent = silent
+        self.silent_requests = 0
+        self.busy = busy
+        self.ignore_channels: set[int] = set()
+        self.interlock = False
+        self.shared_location = False
+        self.unsolicited = b""
+        self.firmware = (2, 0)
+        self.hardware = (0, 3)
+        self.power = {1: True, 2: True, 3: True, 4: True}
+        self.data = {1: True, 2: True, 3: True, 4: True}
+        self.mv = {1: 4818, 2: 4829, 3: 0, 4: 0}
+        self.ma = {1: 0, 2: 0, 3: 0, 4: 0}
+        # The current read of a channel: first `ma_script` (a number is the reading, an exception
+        # is raised from the write), then `ma_profile` (a function of the fake clock), then `ma`.
+        self.ma_profile: dict[int, Callable[[float], int]] = {}
+        self.ma_script: dict[int, list[int | Exception]] = {}
+        self.current_reads = 0
+        self.on_current_read: Callable[[], None] | None = None  # called before each answer
+        self.read_gate: threading.Event | None = None  # blocks every read until it is set
+        self.read_entered = threading.Event()
+        self.devices: dict[int, list[ListedPort]] = {
+            n: [ListedPort(f"/dev/cu.usbserial-{n}", 0x10C4, 0xEA60, f"{n:04d}", f"1-1.{n}")]
+            for n in (1, 2, 3, 4)
+        }
+        self.requests: list[bytes] = []
+        self.opened: list[tuple[str, float]] = []
+        self.closed = 0
+        self.sessions: list[FakeHubSerial] = []
+        self.sleeps: list[float] = []
+        self.clock_now = 100.0
+        self.events: list[str] = []
+
+    # injected into the code under test
+    def opener(self, port: str, timeout: float) -> FakeHubSerial:
+        if self.busy:
+            raise OSError(16, "Resource busy")
+        self.opened.append((port, timeout))
+        session = FakeHubSerial(self)
+        self.sessions.append(session)
+        return session
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.events.append(f"sleep {seconds:g}")
+        self.clock_now += seconds
+
+    def clock(self) -> float:
+        return self.clock_now
+
+    def lister(self) -> list[ListedPort]:
+        """The ports now attached: the hub itself and every device whose channel is powered."""
+        ports = [HUB_PORT]
+        for ch in (1, 2, 3, 4):
+            ports += self.devices[ch] if self._attached(ch) else []
+        return ports
+
+    def _attached(self, ch: int) -> bool:
+        if not self.power[ch]:
+            return False
+        return not (self.shared_location and ch == 2 and not self.power[1])
+
+    def _current(self, ch: int) -> int:
+        self.current_reads += 1
+        if self.on_current_read is not None:
+            self.on_current_read()
+        script = self.ma_script.get(ch)
+        if script:
+            item = script.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        if ch in self.ma_profile:
+            return self.ma_profile[ch](self.clock_now)
+        return self.ma[ch]
+
+    # the hub's side of the wire
+    def react(self, request: bytes) -> bytes:
+        self.clock_now += self.request_cost
+        lead, self.unsolicited = self.unsolicited, b""
+        if self.silent or self.silent_requests > 0:
+            self.silent_requests = max(0, self.silent_requests - 1)
+            return lead
+        return lead + self._answer(request)
+
+    def _answer(self, request: bytes) -> bytes:
+        cmd, mask, value = request[2], request[3], request[4]
+        ch = {1: 1, 2: 2, 4: 3, 8: 4}.get(mask, 0)
+        if cmd == 0x00:
+            return hub_frame(0x00, mask, int(self.power[ch]))
+        if cmd == 0x01:
+            if self.interlock:
+                return hub_frame(0x01, 0xFF, 0xFF)
+            if ch not in self.ignore_channels:
+                self.power[ch] = bool(value)
+                self.events.append(f"power {ch} {'on' if value else 'off'}")
+            return hub_frame(0x01, mask, value)
+        if cmd == 0x05:
+            self.data[ch] = bool(value)
+            return hub_frame(0x05, mask, value)
+        if cmd == 0x08:
+            return hub_frame(0x08, mask, int(self.data[ch]))
+        if cmd == 0x03:
+            return hub_wide(0x03, mask, self.mv[ch])
+        if cmd == 0x04:
+            return hub_wide(0x04, mask, self._current(ch))
+        if cmd == 0xFD:
+            return hub_frame(0xFD, *self.firmware)
+        if cmd == 0xFE:
+            return hub_frame(0xFE, *self.hardware)
+        return hub_frame(cmd, 0xFF, 0xFF)
+
+
+def leaked_threads(before: set[threading.Thread]) -> list[str]:
+    """Names of threads started since `before` that are still alive (a sampler nobody stopped)."""
+    return [t.name for t in threading.enumerate() if t not in before and t.is_alive()]
+
+
+class SyncSampler(CurrentSampler):
+    """A CurrentSampler without a thread: the window is sampled when the `with` block ends.
+
+    It takes `samples` readings from the hub (fewer when the hub fails first), through the real
+    `_loop`, so the runner sees what a thread would have left behind. Nothing waits for real.
+    """
+
+    def __init__(self, hub: SmartUSBHub, ch: int, *, fake: FakeHub, samples: int = 8) -> None:
+        super().__init__(hub, ch)
+        self.fake = fake
+        self.want = samples
+
+    def __enter__(self) -> SyncSampler:
+        self.fake.events.append("sampler start")
+        self.started = self.fake.clock()
+        return self
+
+    def __exit__(
+        self, et: type[BaseException] | None, ev: BaseException | None, tb: TracebackType | None
+    ) -> None:
+        stop = threading.Event()
+
+        def hook() -> None:
+            if len(self.samples) + 1 >= self.want:
+                stop.set()
+
+        self.fake.on_current_read = hook
+        try:
+            self._loop(stop)
+        finally:
+            self.fake.on_current_read = None
+        self.ended = self.fake.clock()
+        self.fake.events.append("sampler stop")

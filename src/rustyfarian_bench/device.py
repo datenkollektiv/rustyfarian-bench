@@ -6,8 +6,9 @@ import os
 import re
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from typing import Any
 
 from serial.tools import list_ports
 
@@ -18,9 +19,18 @@ from .ui import info, warn
 KNOWN_VIDS = {0x303A, 0x10C4, 0x1A86, 0x0403}
 PORT_PREFIXES = ("/dev/cu.usbmodem", "/dev/cu.usbserial", "/dev/ttyUSB", "/dev/ttyACM")
 
+# SmartUSBHub control port (a WCH CH32 CDC device): it speaks its own protocol, never a board.
+HUB_USB_ID: tuple[int, int] = (0x1A86, 0xFE0C)
+HUB_NOT_A_BOARD = "SmartUSBHub control port, not a board"
+
 # espflash parses this as a clap bool: only "true" / "false" are accepted, not "1".
 ESPFLASH_ENV = {**os.environ, "ESPFLASH_SKIP_UPDATE_CHECK": "true"}
 PROBE_TIMEOUT = 30.0  # seconds `espflash board-info` may take before a probe gives up
+
+# A chip reset re-enumerates a native USB port: it vanishes and returns within a second or two.
+# Outages that end inside this window after the hard reset are the reset itself. Lives here so
+# the identity resolver and the serial reader share one value.
+RESET_GRACE = 5.0
 
 
 @dataclass(frozen=True)
@@ -54,9 +64,105 @@ def missing_tool(tool: str, e: OSError) -> MissingTool:
     return MissingTool(msg)
 
 
+def is_hub_port(vid: int | None, pid: int | None) -> bool:
+    """True for the USB identity of a SmartUSBHub control port."""
+    return (vid, pid) == HUB_USB_ID
+
+
+def cu_name(name: str) -> str:
+    """macOS lists a device as tty.* and cu.*; cu.* is the one to open."""
+    return name.replace("/dev/tty.", "/dev/cu.", 1) if name.startswith("/dev/tty.") else name
+
+
+def twins(name: str) -> set[str]:
+    """`name` with its macOS tty.*/cu.* twin."""
+    other = name.replace("/dev/cu.", "/dev/tty.", 1) if name.startswith("/dev/cu.") else name
+    return {name, cu_name(name), other}
+
+
+def _names(port: str) -> set[str]:
+    """`port`, its realpath and their tty.*/cu.* twins."""
+    return twins(port) | twins(os.path.realpath(port))
+
+
+def _listing(lister: Callable[[], Iterable[Any]] | None) -> Iterable[Any]:
+    """The listed ports; `None` reads `list_ports.comports` now, so a replaced one is seen."""
+    return (lister or list_ports.comports)()
+
+
+def is_listed(port: str, lister: Callable[[], Iterable[Any]] | None = None) -> bool:
+    """Whether pyserial lists `port` (or its tty/cu twin) at all; a failing listing raises."""
+    names = _names(port)
+    return any(getattr(p, "device", None) in names for p in _listing(lister))
+
+
+def location_of(port: str, lister: Callable[[], Iterable[Any]] | None = None) -> str | None:
+    """The USB location of `port` (or of its tty/cu twin); None if unlisted or unknown."""
+    names = _names(port)
+    for p in _listing(lister):
+        if getattr(p, "device", None) in names and getattr(p, "location", None):
+            return str(p.location)
+    return None
+
+
+def port_path(location: str) -> str:
+    """The physical USB port of a pyserial location: `1-1.3:1.0` and `1-1.3` are both `1-1.3`.
+
+    pyserial appends the configuration and interface (`:1.0`) for some drivers (usb-serial bridges
+    on `ttyUSB*`) but not for others (CDC ACM on `ttyACM*`), so a board is matched by its port.
+    """
+    return location.split(":", 1)[0]
+
+
+def port_at(
+    location: str,
+    lister: Callable[[], Iterable[Any]] | None = None,
+    *,
+    accept: Callable[[str], bool] | None = None,
+) -> str | None:
+    """The port to open for the board at USB `location`, or None; `cu.*` over `tty.*`.
+
+    With `accept`, the first port at the location that passes it.
+    """
+    names = {
+        p.device
+        for p in _listing(lister)
+        if getattr(p, "location", None)
+        and port_path(p.location) == port_path(location)
+        and not _is_hub_entry(p)
+    }
+    ports = sorted(d for d in names if not (d.startswith("/dev/tty.") and cu_name(d) in names))
+    if accept is None:
+        return ports[0] if ports else None
+    return next((d for d in ports if accept(d)), None)
+
+
+def _is_hub_entry(p: Any) -> bool:
+    return is_hub_port(getattr(p, "vid", None), getattr(p, "pid", None))
+
+
+def _is_hub_device(port: str, lister: Callable[[], Iterable[Any]] | None = None) -> bool:
+    names = _names(port)
+    try:
+        entries = _listing(lister)
+        return any(_is_hub_entry(p) and names & _names(p.device) for p in entries)
+    except Exception:  # an unreadable port list is no reason to refuse a probe
+        return False
+
+
+def refuse_hub_port(port: str, lister: Callable[[], Iterable[Any]] | None = None) -> None:
+    """Raise `PortRequired` for a SmartUSBHub control port; a failing listing lets it pass."""
+    if _is_hub_device(port, lister):
+        raise PortRequired(
+            f"{port} is a SmartUSBHub control port, not a board; pick the board's port"
+        )
+
+
 def candidate_ports() -> list[str]:
     ports = []
     for p in list_ports.comports():
+        if _is_hub_entry(p):
+            continue
         if p.vid in KNOWN_VIDS or p.device.startswith(PORT_PREFIXES):
             # macOS lists each device as tty.* and cu.*; cu.* is the one to open.
             if p.device.startswith("/dev/tty.") and os.path.exists(
@@ -100,8 +206,11 @@ def probe_error(text: str) -> str:
 def probe(port: str) -> tuple[Device | None, str]:
     """Ask espflash which chip answers on `port`; on failure return espflash's error.
 
-    Raises `MissingTool` when espflash itself cannot be run.
+    Raises `MissingTool` when espflash itself cannot be run. A SmartUSBHub control port is
+    never probed: it is not a board, and espflash would only disturb it.
     """
+    if _is_hub_device(port):
+        return None, HUB_NOT_A_BOARD
     try:
         out = subprocess.run(
             ["espflash", "board-info", "--port", port, "--non-interactive"],
@@ -133,7 +242,7 @@ def usb_ports(usb_id: str, usb_serial: str | None = None) -> list[str]:
     vid, pid = (int(part, 16) for part in usb_id.split(":"))
     found = []
     for p in list_ports.comports():
-        if p.vid != vid or p.pid != pid:
+        if p.vid != vid or p.pid != pid or _is_hub_entry(p):
             continue
         if usb_serial is not None and p.serial_number != usb_serial:
             continue
@@ -143,6 +252,37 @@ def usb_ports(usb_id: str, usb_serial: str | None = None) -> list[str]:
             continue
         found.append(p.device)
     return sorted(found)
+
+
+def usb_identity_of(
+    port: str, lister: Callable[[], Iterable[Any]] | None = None
+) -> tuple[str, str | None] | None:
+    """The listed `("vid:pid", serial)` of `port` (or its tty/cu twin); None without a VID:PID."""
+    names = _names(port)
+    for p in _listing(lister):
+        vid, pid = getattr(p, "vid", None), getattr(p, "pid", None)
+        if getattr(p, "device", None) in names and vid is not None and pid is not None:
+            return f"{vid:04x}:{pid:04x}", getattr(p, "serial_number", None)
+    return None
+
+
+def port_matches_usb(
+    port: str,
+    usb_id: str,
+    usb_serial: str | None = None,
+    lister: Callable[[], Iterable[Any]] | None = None,
+) -> bool:
+    """Whether the listed entry for `port` has this `vid:pid` (and serial, when given)."""
+    vid, pid = (int(part, 16) for part in usb_id.split(":"))
+    names = _names(port)
+    for p in _listing(lister):
+        if getattr(p, "device", None) not in names or _is_hub_entry(p):
+            continue
+        if getattr(p, "vid", None) != vid or getattr(p, "pid", None) != pid:
+            continue
+        if usb_serial is None or getattr(p, "serial_number", None) == usb_serial:
+            return True
+    return False
 
 
 def _no_board(board: Board, timeout: float | None, detail: str = "") -> NoBoardInTime:
@@ -226,6 +366,8 @@ def wait_for(
     A match is returned only once every other port is a wrong chip, so a busy or
     silent port blocks the decision until it resolves or the deadline names it.
     """
+    if port is not None:
+        refuse_hub_port(port)
     info(f"Checking for {board.name} ({board.chip})...")
     deadline = None if timeout is None else clock() + timeout
     asked = False

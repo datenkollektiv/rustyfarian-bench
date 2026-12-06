@@ -764,3 +764,35 @@ def test_list_ports_prefers_the_cu_twin_on_macos(monkeypatch: pytest.MonkeyPatch
 
 def test_the_fingerprint_is_none_for_a_node_that_cannot_be_examined(bench: Bench) -> None:
     assert boards.fingerprint(port_info("/dev/nope"), bench.stat) is None
+
+
+# -- the SmartUSBHub control port is not a board -------------------------------------------------
+
+HUB_VID, HUB_PID = 0x1A86, 0xFE0C
+
+
+def test_list_ports_skips_the_hub_but_keeps_a_ch340_and_a_native_usb_board(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = [
+        comport("/dev/ttyACM0", HUB_VID, HUB_PID, "2B98BDDFC1ECABCD"),  # the hub
+        comport("/dev/ttyUSB0", 0x1A86, 0x7523, None),  # CH340 bridge on a board
+        comport("/dev/ttyACM1", NATIVE_VID, NATIVE_PID, MAC),
+    ]
+    monkeypatch.setattr(list_ports, "comports", lambda: fake)
+    monkeypatch.setattr(boards, "_by_id_links", dict)
+
+    assert [p.port for p in boards.list_ports()] == ["/dev/ttyACM1", "/dev/ttyUSB0"]
+
+
+def test_the_registry_never_lists_the_hub_as_a_board(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = [
+        comport("/dev/ttyACM0", HUB_VID, HUB_PID, "2B98BDDFC1ECABCD"),
+        comport("/dev/ttyACM1", NATIVE_VID, NATIVE_PID, MAC),
+    ]
+    monkeypatch.setattr(list_ports, "comports", lambda: fake)
+    monkeypatch.setattr(boards, "_by_id_links", dict)
+
+    listing = BoardRegistry(parts_file=None).snapshot()
+
+    assert [b["port"] for b in listing["boards"]] == ["/dev/ttyACM1"]

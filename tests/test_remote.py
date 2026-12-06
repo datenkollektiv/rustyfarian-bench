@@ -145,6 +145,40 @@ def test_a_probe_or_run_on_an_attended_only_step_is_allowed() -> None:
     assert remote.remote_violations(scenario(steps=steps)) == []
 
 
+def test_hub_steps_are_not_host_commands_and_run_remotely() -> None:
+    # The bench runs `power` and `data` itself on the Pi: no host command leaves the job.
+    steps = (
+        Step(say="cold boot", power="cycle", expect=("ready",)),
+        Step(say="cut", power="off", duration=2.0),
+        Step(say="back", power="on", expect=("ready",)),
+        Step(say="no host", data="off", duration=2.0),
+        Step(say="again", data="on", expect=("ready",)),
+    )
+
+    assert remote.remote_violations(scenario(steps=steps)) == []
+
+
+HUB_SCENARIO = """\
+examples = ["ex1"]
+
+[[step]]
+say = "cold boot"
+power = "cycle"
+power_off_s = 1.5
+expect = "ready"
+
+[[step]]
+say = "cut the data lines"
+data = "off"
+duration = 3
+
+[[step]]
+say = "and back"
+data = "on"
+expect = "ready"
+"""
+
+
 # -- creating a job ----------------------------------------------------------------------------
 
 
@@ -168,6 +202,19 @@ def test_create_job_lays_out_a_runnable_repo(tmp_path: Path) -> None:
     (found,) = cfg.scenarios
     assert (found.board.key, found.name, found.examples) == ("c6", "connect", ("ex1", "ex2"))
     assert (cfg.boards["c6"].baud, cfg.boards["c6"].reset) == (115200, "rts")
+
+
+def test_a_job_scenario_with_hub_steps_is_accepted_and_loads(tmp_path: Path) -> None:
+    job = create_job(tmp_path, meta(), HUB_SCENARIO, IMAGE)
+
+    (found,) = config.load(tmp_path / job.id).scenarios
+
+    assert [(s.power, s.data, s.power_off_s) for s in found.steps] == [
+        ("cycle", None, 1.5),
+        (None, "off", 2.0),
+        (None, "on", 2.0),
+    ]
+    assert remote.remote_violations(found) == []
 
 
 def test_the_generated_flash_command_runs_the_flash_image_module_on_the_image(
