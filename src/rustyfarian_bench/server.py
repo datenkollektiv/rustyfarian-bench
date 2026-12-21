@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from . import __version__, boards, remote
+from . import __version__, boards, device, remote
 from .config import ConfigError
 from .status import StatusWriter
 
@@ -44,6 +44,7 @@ class SubmitRequest(BaseModel):
     example: str
     scenario: str
     image: str  # base64
+    part: str | None = Field(default=None, max_length=remote.NAME_MAX)
 
 
 class FlashRequest(BaseModel):
@@ -232,10 +233,31 @@ def create_app(
         if len(req.scenario.encode("utf-8", errors="replace")) > MAX_SCENARIO:
             raise HTTPException(413, f"scenario: more than {MAX_SCENARIO} bytes")
         image = _decode_image(req.image)
-        meta = {"board": req.board.model_dump(), "check": req.check, "example": req.example}
+        meta: dict[str, Any] = {
+            "board": req.board.model_dump(),
+            "check": req.check,
+            "example": req.example,
+        }
+        part = ""
+        if req.part is not None:  # resolved before create_job: a refusal leaves no job directory
+            try:
+                target = registry.resolve_target(None, req.part)
+            except boards.UnknownPort as e:
+                raise HTTPException(422, str(e)) from None
+            except ConfigError:  # the reply must not reveal where the file lives
+                raise HTTPException(503, "the parts file cannot be read") from None
+            asked = device.normalize_chip(req.board.chip)
+            if target.chip is not None and device.normalize_chip(target.chip) != asked:
+                raise HTTPException(
+                    422,
+                    f"part: {req.part!r} is a {target.chip} board, "
+                    f"but the board asks for {asked!r}",
+                )
+            meta["board"]["mac"] = target.mac  # the host's MAC replaces a committed one
+            part = target.name or req.part
         submitter = str(request.scope.get("submitter", ""))
         try:
-            job = remote.create_job(outbox, meta, req.scenario, image, submitter)
+            job = remote.create_job(outbox, meta, req.scenario, image, submitter, part=part)
         except ConfigError as e:
             raise HTTPException(422, str(e)) from None
         if status is not None:
@@ -290,7 +312,7 @@ def create_app(
     @app.get("/boards")
     def get_boards() -> dict[str, Any]:
         try:
-            return registry.snapshot()
+            return {**registry.snapshot(), "features": ["submit-part"]}
         except ConfigError:  # the reply must not reveal where the file lives
             raise HTTPException(503, "the parts file cannot be read") from None
 

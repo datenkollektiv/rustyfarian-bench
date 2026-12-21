@@ -14,10 +14,10 @@ timeline
         Remote flash keeps NVS (feature-doc) : `serve` writes the merged image by its partition table, so NVS survives a remote job and an uploaded NVS image provisions a device over the bench, which rgb-clock's provisioned checks need
         Remote flash only (feature-doc) : `POST /flash` and `just pi-flash --part NAME IMAGE` write a snapshot to one bench board and pass on its boot banner, replacing the SSH copy-and-flash workaround; built, awaiting the Pi run
         Bench kiosk v2 (feature-doc) : the display shows the running job and the last verdicts, from a status file `serve` writes and a `kiosk` subcommand polls
+        Host-side board pinning (feature-doc) : `submit --part NAME` runs a check on one named bench board, resolved by the host from `parts.toml`, so the client needs no MAC; v2 of the remote board list
     section Near term
         Bench maintenance mode : `serve` refuses new jobs while a maintenance marker exists, so `pi-upgrade` and a restart drain the queue instead of racing a submit
         Outbox retention : `serve` deletes finished jobs after N days, images and logs included, so stored Wi-Fi credentials and serial logs live a window, not forever, while the newest 5 finished jobs stay for the kiosk's verdict history
-        Host-side board pinning : a remote check asks for a board by its `parts.toml` name, as a flash job already does, so the client needs no MAC; v2 of the remote board list
         Native-USB S3 on the bench : a probe and a flash job leave a native-USB S3 running, its USB serial is checked against the probed MAC, and a `board-info` re-enumeration does not mark every probe as a changed port
         Bench host hardening : the open questions of the archived host provisioning doc, from secret backups and SHA pins to a sandboxed unit, a cert expiry warning and the Wi-Fi PSK on the boot partition
         Result traceability : results record the consumer git revision, dirty flag and scenario hash

@@ -126,6 +126,7 @@ class Job:
     flash: dict[str, Any] = field(default_factory=dict)
     kind: str = "check"  # "flash" for a flash-only job; defaulted so an older job.json loads
     port: str = ""  # the port a flash job is pinned to; empty for a check
+    part: str = ""  # the part name a check job is pinned to; defaulted so an older job.json loads
 
 
 def _now() -> str:
@@ -345,6 +346,7 @@ def create_job(
     *,
     kind: str = "check",
     port: str = "",
+    part: str = "",
 ) -> Job:
     """Validate an upload and lay it out as `outbox/<id>/`; the job is queued, not started.
 
@@ -369,6 +371,7 @@ def create_job(
         flash=flash_image.describe(flash),
         kind=kind,
         port=port,
+        part=part,
     )
     job_dir = _make_job_dir(outbox, job)
     try:

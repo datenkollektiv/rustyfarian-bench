@@ -61,6 +61,7 @@ class Target:
     port: str
     mac: str | None
     name: str | None
+    chip: str | None = None  # the probed chip of a part target; None when never probed
 
 
 @dataclass(frozen=True)
@@ -384,7 +385,7 @@ class BoardRegistry:
             )
         if len(found) > 1:
             raise UnknownPort(f"part: {part!r} is ambiguous, several attached boards carry it")
-        return Target(found[0]["port"], found[0]["mac"], part)
+        return Target(found[0]["port"], found[0]["mac"], part, found[0]["chip"])
 
     def _board(
         self, info: PortInfo, fp: Fingerprint | None, parts: dict[str, Part] | None, stamp: str
