@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import config, flash_image, remote, runner, ui
+from . import config, device, flash_image, remote, runner, ui
 from .config import ConfigError, Scenario
 
 POLL_INTERVAL = 1.0
@@ -158,7 +158,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
         ui.warn(str(e))
         return 1
     except RemoteError as e:
-        ui.warn(str(e))
+        ui.warn(_safe(e))
         return 2
     except KeyboardInterrupt:
         print()
@@ -187,6 +187,9 @@ def _submit(args: argparse.Namespace) -> int:
     if reasons := remote.remote_violations(scenario):
         ui.warn(f"{scenario.board.key}/{scenario.name} cannot run remotely: " + "; ".join(reasons))
         return 2
+    part: str | None = getattr(args, "part", None)
+    if part is not None:  # before any image read or build: a refusal costs nothing
+        _check_part(base, part, scenario.board)
     if args.image:
         try:
             image = args.image.read_bytes()
@@ -207,18 +210,25 @@ def _submit(args: argparse.Namespace) -> int:
         "baud": board.committed_baud,
         "reset": board.reset,
     }
-    if board.committed_mac:
+    if board.committed_mac and part is None:  # with --part the host's MAC is the pin
         board_meta["mac"] = board.committed_mac
-    body = {
+    body: dict[str, Any] = {
         "board": board_meta,
         "check": scenario.name,
         "example": args.example,
         "scenario": scenario.path.read_text(encoding="utf-8"),
         "image": base64.b64encode(image).decode("ascii"),
     }
+    if part is not None:
+        body["part"] = part
     job = _request(f"{base}/jobs", body, POST_TIMEOUT)
     job_id = str(job["id"])
     ui.info(f"submitted job {job_id}")
+    if part is not None and job.get("part") != part:
+        ui.warn(
+            f"job {_safe(job_id)}: the bench host did not confirm --part {_safe(part)}; "
+            "it may run on any attached board"
+        )
     if not args.wait:
         return 0
     try:
@@ -227,6 +237,51 @@ def _submit(args: argparse.Namespace) -> int:
         print()
         ui.warn(f"stopped waiting; job {job_id} keeps running on the bench host")
         return 130
+
+
+def _check_part(base: str, part: str, board: config.Board) -> None:
+    """Refuse `--part` before the build unless the host honours it and one verified board has it."""
+    reply = _request(f"{base}/boards", None, GET_TIMEOUT)
+    listed = reply.get("boards")
+    parts = reply.get("parts")
+    features = reply.get("features")
+    if (
+        not isinstance(listed, list)
+        or not all(isinstance(b, dict) for b in listed)
+        or not isinstance(parts, dict)
+    ):
+        raise RemoteError(f"{base}/boards: unexpected reply")
+    if not isinstance(features, list) or "submit-part" not in features:
+        raise RemoteError("the bench host ignores --part; upgrade its serve")
+    shown = _safe(part)
+    if not parts.get("loaded"):
+        raise RemoteError(f"--part {shown}: the bench host has no parts file")
+    verified = [b for b in listed if b.get("verified") and b.get("name")]
+    found = [b for b in verified if b["name"] == part]
+    if not found:
+        names = ", ".join(sorted({_safe(b["name"]) for b in verified})) or "none"
+        raise RemoteError(
+            f"--part {shown}: no verified board has that name (verified: {names}); "
+            "an unverified board needs `boards --probe` first"
+        )
+    if len(found) > 1:
+        raise RemoteError(f"--part {shown}: several attached boards carry that name")
+    row = found[0]
+    chip = row.get("chip")
+    if (
+        isinstance(chip, str)
+        and chip
+        and device.normalize_chip(chip) != device.normalize_chip(board.chip)
+    ):
+        raise RemoteError(
+            f"--part {shown} is a {_safe(chip)} board, but the scenario wants {board.chip}"
+        )
+    mac = row.get("mac")
+    if board.committed_mac and isinstance(mac, str) and board.committed_mac.lower() != mac.lower():
+        ui.warn(
+            f"the committed mac {board.committed_mac} differs from "
+            f"{shown} ({_safe(mac)}); the bench host's MAC is used"
+        )
 
 
 def cmd_flash(args: argparse.Namespace) -> int:

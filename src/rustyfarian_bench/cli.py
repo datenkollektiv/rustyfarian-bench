@@ -398,6 +398,11 @@ def main(argv: list[str] | None = None) -> int:
     submit.add_argument("--image", type=Path, help="flash image to upload instead of building one")
     submit.add_argument("--no-build", action="store_true", help="skip the build and image steps")
     submit.add_argument("--wait", action="store_true", help="wait for the verdict and exit with it")
+    submit.add_argument(
+        "--part",
+        metavar="NAME",
+        help="run on the attached board the bench host's parts file names NAME",
+    )
     submit.set_defaults(func=client.cmd_submit)
 
     boards = sub.add_parser("boards", help="list the boards on a remote bench host")

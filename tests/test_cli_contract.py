@@ -5,7 +5,8 @@ additions are `--status-file` and `--parts` on `serve`, a `kiosk` subcommand and
 subcommand, and all are optional here so the guard can land before them. The `kiosk` and
 `hub` options are not in the snapshot, so `test_kiosk_has_its_options` and
 `test_hub_has_its_actions_and_shared_options` pin them. Anything else that appears or
-disappears fails. `flash` (remote flash only v1) is pinned in the snapshot.
+disappears fails. `flash` (remote flash only v1) is pinned in the snapshot, and so is
+`submit --part` (host-side board pinning v1, an additive option).
 """
 
 import argparse
@@ -33,7 +34,7 @@ SNAPSHOT_OPTIONS: dict[str, set[str]] = {
         "--unattended",
         "--attended",
     },
-    "submit": {"--bench", "--check", "--image", "--no-build", "--wait"},
+    "submit": {"--bench", "--check", "--image", "--no-build", "--wait", "--part"},
     "boards": {"--bench", "--probe", "--port", "--json"},
     "flash": {
         "--bench",

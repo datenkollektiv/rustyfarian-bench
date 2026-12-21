@@ -224,6 +224,7 @@ mac = "dc:54:75:aa:bb:cc"   # yours: `just detect` shows it
 - `bench.local.toml` is not a scenario: `bench/<board>/*.toml` never matches it.
 - A `mac` in either file must have the form `aa:bb:cc:dd:ee:ff`, or loading fails instead of a run that never finds its board.
 - `submit` sends only the `mac` and `baud` from `bench.toml`: local values describe this machine, not the bench host.
+- With `submit --part NAME`, the bench host's MAC for that name pins the job, and a committed `mac` is not sent.
 - A run says "pinned by bench.local.toml" when the file supplied the MAC, and the wrong-board warning names the pinned MAC and its file.
 
 ## Step kinds
@@ -504,6 +505,10 @@ rustyfarian-bench --repo . submit s3 hal_s3_b3f --wait
 - `submit <board> <example>` builds (`--no-build` skips it), runs the `image` command, uploads and prints the job id.
 - `--image PATH` uploads that file instead and skips both commands.
 - `--check NAME` picks a check when several list the example.
+- `--part NAME` runs the check on the board the host's parts file names `NAME`, as `boards` lists it.
+- The name is checked against the host's board list before the build, so an unknown name costs no build.
+- An unverified board needs `boards --probe` first, as `submit` has no `--probe`.
+- The host must advertise `submit-part` in its board list; an older `serve` would drop the name, so `submit` refuses it.
 - `--bench URL` names the bench host, and wins over `RUSTYFARIAN_BENCH_URL`.
 - Without `--wait`, `submit` returns at once; with it, it polls the log once a second and exits like `run`.
 - That is 0 on `pass`, 3 on `unverified` or `incomplete`, and 1 on any other verdict.
@@ -617,6 +622,10 @@ outbox/20261112-093000-a1b2c3/
 - `outbox/` is kept forever, and an image can hold Wi-Fi credentials, so clear the outbox yourself.
 - `GET /jobs/<id>?offset=N` returns the job and the log from byte `N`.
 - `POST /jobs` takes a JSON body with the scenario and the base64 image, and answers with the job, `submitter` included.
+- An optional `part` in `POST /jobs` pins the job to that board's MAC, and the job echoes it back as `part`.
+- A job's `part` is the board name it was pinned to, `""` if none.
+- An unknown, unverified, ambiguous or wrong-chip `part`, or a host without a parts file, answers 422; an unreadable parts file answers 503.
+- `GET /boards` carries `features`, which lists `submit-part` on a host that honours `part`.
 - `POST /flash` takes `port` or `part`, the base64 `image` and optional `baud`, `reset` and `expect`, and answers with the job.
 - A job's `kind` is `check` or `flash`; a flash job's `port` is the port it was queued for, and its board, check and example are the part name or chip, `flash` and `flash`.
 - A job's `flash` is `{"mode": "segments" | "flat", "ops": [{"kind": "write" | "erase", "offset", "size", "label"}]}`, offsets and sizes as hex strings, fixed when the job is queued.

@@ -12,6 +12,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A `duration` step takes `current = { min_ma, max_ma, peak_ma }`: the hub samples the board's current over the window, the mean and the peak are judged, and the samples go to a `.current<N>.csv` beside the log.
 - Scenario steps take `power = "cycle"|"off"|"on"` (with `power_off_s`) and `data = "off"|"on"`: a cold boot, a power loss or a lost USB host on the board's SmartUSBHub channel; every touched channel is restored at the end, and results record `hub = { channel, power, data }`; a timed window after a switch-on fails when the board has not reconnected by the end of the reset grace, however short the window.
 - `rustyfarian-bench hub status|map|power|data|measure` and `just hub-*` drive a SmartUSBHub: per-channel power and data, voltage and current, and a learned channel-to-USB-location map (`hub-map.toml`); a map that gives two channels one location is refused, and a `hub map` that sees it keeps the old file.
+- `submit --part NAME` runs a check on the board the bench host's parts file names, so a public consumer repo needs no committed MAC; the name is checked against `GET /boards` before the build.
+- `POST /jobs` takes an optional `part`: the host resolves it like `POST /flash`, pins the job to that board's MAC (replacing a committed one), echoes `part` in the job, and answers 422 or 503 without queuing.
+- `GET /boards` carries `features: ["submit-part"]`, so `submit --part` refuses an older `serve` that would drop the name.
 
 ### Changed
 

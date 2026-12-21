@@ -401,6 +401,41 @@ def test_submit_takes_the_bench_url_from_the_environment(
     assert args.bench == "https://bench.example.net:8443"
 
 
+def test_submit_parses_part_into_args(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _capture_submit(monkeypatch)
+
+    argv = ["--repo", str(tmp_path), "submit", "s3", "ex", "--bench", "http://x", "--part", "kite"]
+    assert cli.main(argv) == 0
+
+    [args] = seen
+    assert args.part == "kite"
+
+
+def test_submit_without_part_leaves_it_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _capture_submit(monkeypatch)
+
+    assert cli.main(["--repo", str(tmp_path), "submit", "s3", "ex", "--bench", "http://x"]) == 0
+
+    [args] = seen
+    assert args.part is None
+
+
+@pytest.mark.parametrize("option", [["--port", "/dev/ttyUSB0"], ["--probe"]])
+def test_submit_still_refuses_port_and_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: list[str]
+) -> None:
+    seen = _capture_submit(monkeypatch)
+
+    argv = ["--repo", str(tmp_path), "submit", "s3", "ex", "--bench", "http://x", *option]
+    with pytest.raises(SystemExit) as exc:
+        cli.main(argv)
+
+    assert exc.value.code == 2
+    assert seen == []
+
+
 def test_a_bench_flag_wins_over_the_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
